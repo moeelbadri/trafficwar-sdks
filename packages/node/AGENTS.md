@@ -1,9 +1,16 @@
 # Applying @trafficwar/node correctly
 
-Read this guide before instrumenting an application. `README.md` contains the
-full API and tier-placement rules. This is a server SDK for Node 22+;
-framework hooks and dependency instrumentation must be implemented by the
-application. Installing the package alone does not capture requests.
+Read this guide and the installed package's `README.md` before writing hooks. `@trafficwar/node` is a transport SDK for Node 22+, not automatic instrumentation. This guide assumes Node SDK 5 or newer.
+
+## Decide what to measure
+
+1. Find the application's actual request completion hook, matched route template, and dependency call sites. Start with one measured backend span per selected request. Add only the dependency and edge spans you can measure. Exclude TrafficWar's own ingest/catalog calls and long-lived live streams; use explicit method/template selection for public telemetry.
+2. Keep the **operation** (`label`, e.g. `GET /users/:id`), **instance** (`source`, e.g. `backend-a` or `backend-b`), **work** (`operation_type`, e.g. `route.handler`), and **destination** (the server-side API key) separate. Different routes need distinct labels; replicas of the same route should share its label and use different source aliases. Do not add `origin`, `station_name`, `service`, or `service_id` fields. Use `path` for the matched template, not the incoming raw URL.
+3. Use `http` / `server` and a plain backend alias for handlers. For outbound HTTP use `external` / `client` and the dependency alias, plus its method and outcome. Use `database`, `redis`, or `s3` for native calls. For HTTP the map checks `source` before `span_kind`: `https://api.example.com` is Edge even with `server`, while `api.example.com` is Backend even with `client`. Use only allowlisted caller origins or bounded aliases such as `web-direct` and `web-other`; do not forward arbitrary `Host`, `Origin`, or `Referer` values.
+4. Record wall-clock `timestamp` before each operation and measure `latency_ms` with a monotonic clock. An edge span must cover a separately measured outer boundary, not a copy of the handler and not a browser round trip inferred from server logs or headers. Do not trust a proxy timing header from direct callers. Omit a tier you did not measure.
+5. Put related spans next to each other in one capture in dependency → backend → edge order, with one shared `trace_id` and `label`. Keep separate event IDs and actual per-span starts/durations. No `span_id` or `parent_span_id` is supported. An array alone is not a trace.
+
+Treat public telemetry as publication: even redacted route templates, statuses, timings, and dependency names are visible. Use a private destination unless that exposure is explicitly intended. Never include secrets, headers, cookies, request bodies, raw query strings, SQL text, or personal identifiers in event metadata.
 
 ## Lifecycle and delivery
 
@@ -23,6 +30,10 @@ application. Installing the package alone does not capture requests.
   distinct events. Spans share `trace_id`, not `event_id`.
 - Supply `event`, `label`, `source`, `operation_type`, `span_kind`, `timestamp`, and `latency_ms` on every event. Identity strings must be non-blank; latency must be finite and nonnegative. Record the actual start before work and measure duration with a monotonic clock; there is no timestamp default. Do not fill missing measurements with capture time or zero to pass validation.
 - HTTP events require `http_method`. HTTP events and `external` events carrying `http_method` require the actual `status_code`, or a non-blank `error`/`error_code` when no response exists. Include the method on outbound HTTP calls; do not omit it to bypass outcome validation.
+
+## Verify the integration
+
+Use a fake ingest endpoint with the real SDK. Drive the real framework hook with a successful request, a failure, and two concrete URLs that match one template. Assert the wire body is a bare array with the real method/status, stable route identity, actual timing, and no sensitive input. For dependency failures without a response, assert a redacted error or stable error code rather than a made-up status. Force capture to fail and verify the original response or exception is unchanged. For multi-span requests, also assert same trace ID and label, distinct event IDs, deepest-first order, and the expected `event` / `source` / `span_kind` for each measured tier. Delivery and catalog registration alone do not prove the map topology.
 
 ## Automatic observed pairs
 
@@ -64,63 +75,4 @@ application. Installing the package alone does not capture requests.
 - `debug` keeps safe delivery diagnostics. `verbose` logs only successfully
   registered new pairs, not source inventory or every capture. Both default off.
 
-## Stable event identity
-
-- `event` is the category: `http`, `database`, `redis`, `s3`, or `external`.
-  `operation_type` names the work: `route.handler`, `postgres.select`,
-  `redis.get`, `s3.get_object`, or `payment.authorize`.
-- `label` is a stable human operation name or route template, such as
-  `Checkout` or `GET /users/:id`. Never interpolate a user ID, query string,
-  timestamp, or request-specific value. String typing does not enforce this.
-- `source` is a stable emitter/dependency alias: `backend-a`, `db-primary`,
-  `redis-1`, `assets.ovh-s3`, or `payment-gateway`. It is not the ingest host
-  or a request-specific URL. Allowlist caller-controlled hostnames before
-  using them as sources.
-- `path` carries the route path. Prefer templates for parameterized routes;
-  avoid secrets and query strings. HTTP spans also carry `http_method` and
-  `status_code`.
-- Put a pseudonymous actor identifier in `distinct_id`, a device identifier
-  in `properties`, and request correlation in `trace_id`. Do not use a raw
-  email address as the actor identifier.
-
-```ts
-import { TrafficWar } from "@trafficwar/node";
-
-const trafficwar = new TrafficWar({
-  apiKey: process.env.TRAFFICWAR_API_KEY!,
-  onError: (error) => console.error("TrafficWar delivery failed", error),
-});
-
-// After handling the request: use its measured start time and duration.
-trafficwar.capture({
-  event: "http",
-  label: "Checkout",
-  source: "backend-a",
-  operation_type: "route.handler",
-  span_kind: "server",
-  path: "/v1/checkout",
-  http_method: "POST",
-  status_code: responseStatus,
-  timestamp: requestStartedAt,
-  latency_ms: measuredDurationMs,
-});
-```
-
-## Traces and errors
-
-- Spans for one request must share a non-blank `trace_id` and the same `label`; propagate one request-level ID, never generate an independent ID for each span. Standalone events may omit `trace_id`; a batch alone does not imply a trace. Measure durations with
-  a monotonic clock; `timestamp` is the actual span start as a `Date`, RFC3339
-  string, or integer epoch milliseconds, not capture time after completion.
-- Keep inclusive durations nested. Emit dependency spans first, then the
-  server span, then an edge span if one was actually measured. Do not invent
-  browser latency or emit a synthetic edge span solely to populate the map.
-- Incoming handlers use `event: "http"`, `span_kind: "server"`, and a backend
-  source. Outbound HTTP dependencies use `event: "external"`,
-  `span_kind: "client"`, and a stable dependency source. Database, Redis, and
-  S3 spans use their own categories and dependency sources.
-- `event`, `source`, and `span_kind` determine tier placement; `source` can
-  take precedence over `span_kind`. Read the README's tier rules before
-  choosing a source. `operation_type` does not choose a tier.
-- Errors require `status_code >= 400`, non-empty `error`, or non-empty
-  `error_code`. Put stack traces in `properties`. Properties alone do not
-  mark an event as an error; redact secrets before capture.
+See the README for field details, actor identity, trace examples, and tier precedence.

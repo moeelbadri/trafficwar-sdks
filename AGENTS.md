@@ -10,8 +10,8 @@ instrumentation. Framework integration examples live under `examples/`.
   `node_modules/@trafficwar/node/AGENTS.md`. Agents do not necessarily load
   guidance from dependencies automatically; link it from the application's
   own `AGENTS.md` when integrating the SDK.
-- For Python, read `packages/python/README.md` and the actual installed
-  version's API. Automatic batching and required complete event inputs need
+- For Python, start with [AI-assisted integration](packages/python/README.md#ai-assisted-integration)
+  and check the actual installed version's API. Automatic batching and required complete event inputs need
   Python SDK 2.0.0 or newer; do not assume an older installation exposes them.
 - Keep `event` and `label` stable across requests. Use the canonical taxonomy
   and trace rules in the package README. Never put request IDs or user data

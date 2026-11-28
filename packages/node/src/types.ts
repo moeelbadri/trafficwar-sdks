@@ -50,36 +50,53 @@ export type S3Source = OpenString<
  * contract. Account and service identity are always derived from the API key.
  */
 export interface TrafficWarEvent {
+  /** Category: `http` for incoming requests; `external` for outbound HTTP; `database`, `redis`, or `s3` for native dependencies. Custom categories are accepted. */
   event: EventCategory;
+  /** UUID for this event only. Omit for a generated UUIDv7. Use `trace_id`, not this field, to link spans. */
   event_id?: string;
-  /** Actual span start: RFC3339 string, integer epoch milliseconds, or Date. */
+  /** Actual start of this span, recorded before work: RFC3339, integer Unix epoch milliseconds, or `Date`. No capture-time default. */
   timestamp: string | number | Date;
-  /** Measured duration; finite and nonnegative. */
+  /** Inclusive elapsed milliseconds measured with a monotonic clock. Must be finite and nonnegative; zero is not a placeholder. */
   latency_ms: number;
+  /** Optional JSON diagnostics or metadata. Redact sensitive values before capture. Does not classify errors. */
   properties?: JsonValue;
+  /** Optional caller user-agent string, not a stable actor or device ID. */
   user_agent?: string;
+  /** Stable request operation, e.g. `GET /users/:id` or `Checkout`. Use the same label across its spans. No raw IDs or query strings. */
   label: string;
+  /** Optional caller IP for enrichment. Omit unless needed and permitted. */
   ip?: string;
   /**
-   * Stable emitter or dependency alias. External-service stations are keyed by
-   * this value. For S3, use a provider such as `ovh-s3`, or
-   * `<bucket>.<provider>` such as `assets.ovh-s3` when separate bucket stations
-   * are useful. Put the concrete action in `operation_type`.
+   * Stable origin, emitter, or dependency alias, e.g. `web-direct`, `backend-a`,
+   * or `payment-gateway`. Not a route label or the API-key-selected service.
+   * For `http`, source rules can override `span_kind` in SpaceWar. Use a plain
+   * backend alias for handlers; an `https://` source selects Edge.
+   * For S3 use `ovh-s3` or `<bucket>.<provider>` such as `assets.ovh-s3`.
    */
   source: string;
+  /** Optional caller country for geo enrichment, e.g. `US`. */
   country?: string;
+  /** Optional caller city for geo enrichment. */
   city?: string;
+  /** One nonblank request ID shared by related spans. Omit for a standalone event. A batch alone does not link spans. */
   trace_id?: string;
+  /** Optional stable, pseudonymous actor ID. Not the request, device, or account ID; never send raw email. */
   distinct_id?: string;
+  /** Optional matched route template, e.g. `/users/:id`. Do not include query strings, fragments, or raw parameter values. */
   path?: string;
-  /** Required for HTTP events. RFC HTTP token, normalized to uppercase after trimming. */
+  /** Required for `http`; also send for outbound HTTP (`external`). A 1–64-character HTTP token, trimmed and uppercased. */
   http_method?: string;
+  /** Nonblank, redacted failure message. Use this or `error_code` for HTTP failures without a response. */
   error?: string;
+  /** Optional exception text. Does not classify an event as an error on its own. */
   exception?: string;
+  /** Stable, nonblank failure code, e.g. `UPSTREAM_TIMEOUT`. Does not need a fabricated status for a response-less failure. */
   error_code?: string;
+  /** Role in the measured work, e.g. `server` for a handler or `client` for a dependency call. Does not override HTTP source placement. */
   span_kind: SpanKind;
-  /** Concrete work performed, such as `route.handler` or `google.routes.compute`. */
+  /** Concrete work for this span, e.g. `route.handler`, `postgres.select`, or `s3.get_object`. Does not select a tier. */
   operation_type: OperationType;
+  /** Actual HTTP response status, including on outbound calls. Codes >= 400 mark errors. Omit if no response and set `error` or `error_code`. */
   status_code?: number;
 }
 

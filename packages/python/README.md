@@ -7,6 +7,14 @@ Official, typed Python server SDK for durable event ingestion into
 > complete event inputs. See [Event fields](#event-fields) and the lifecycle
 > examples below before upgrading.
 
+## AI-assisted integration
+
+1. Use `trafficwar` 2.0+ in a trusted backend. Installing it does not instrument your framework. Find the request completion hook and matched route template. Reuse one sync or async client per server-side API key; drain it during graceful shutdown, not per request.
+2. Start with one measured handler span: `event="http"`, `span_kind="server"`, `source="backend-a"`, `operation_type="route.handler"`. Use a stable `label` such as `GET /users/:id` and the matched `path` such as `/users/:id`. Different routes need distinct labels; replicas share the label and differ by `source`. The API key selects the service; do not invent `origin`, `station_name`, or `service_id` fields.
+3. Record the wall-clock start before work and elapsed time with `perf_counter()`. Add only measured dependency and edge spans. An outer server-side interval is not a browser round trip. Use the rules in [Traces and tiers](#traces-and-tiers) before choosing the source. Exclude TrafficWar's own requests and live streams from instrumentation.
+4. Record the actual method and response status, or a nonblank error/code if no response exists. Keep capture failures from changing the response or hiding an application exception. Do not capture raw URLs, headers, cookies, bodies, SQL, secrets, or personal data. Use a private destination unless publishing route, outcome, and timing metadata is intentional.
+5. Verify through the real framework hook with fake ingest: exercise success, failure, and two URLs matching the same template. Check stable route identity, actual outcome and timing, redaction, and that a failed capture leaves the application outcome intact. For a trace, check the same `trace_id` and `label`, unique event IDs, and dependency → backend → edge wire order. Python does not register a catalog of observed pairs.
+
 ## Install
 
 ```bash
@@ -121,6 +129,8 @@ try:
                 "source": "search-provider",
                 "operation_type": "search.query",
                 "span_kind": "client",
+                "http_method": "POST",
+                "status_code": 200,
                 "timestamp": at(48),
                 "latency_ms": 12.0,
             },
@@ -247,30 +257,11 @@ own fields, in this order:
    **edge**.
 5. Anything else — **edge**.
 
-`source` is compared case-insensitively and is tested before `span_kind`, so a
-`source` such as `api.example.com` or `backend-a` pins a span to the backend
-tier regardless of its `span_kind`. Sending your own API hostname as the
-`source` of a browser-facing span is the most common way to get a span on the
-wrong tier. `operation_type` never affects tier placement; it names the
-concrete activity. Only `server` and `client` select an HTTP tier:
-`producer`, `consumer`, and `internal` fall through to rule 5, so an `http`
-span with one of those kinds lands on the edge tier.
+For HTTP, `source` is compared case-insensitively before `span_kind`: `https://api.example.com` is Edge even with `server`, while `api.example.com` is Backend even with `client`. If no source rule matches, only `server` and `client` affect the tier. `operation_type` names the work, not the tier.
 
-On the edge and backend tiers the station is named by `label`, and `source`
-becomes an instance dot inside that station. Infrastructure stations are named
-from `event` and `source`, so `db-replica-1`, `redis-1`, `assets.ovh-s3`, and
-`search-provider` each get their own station.
+In the application map, Edge and Backend stations group by `label`, with `source` distinguishing instances. Infrastructure grouping depends on the category; for example, Redis replicas can share a station, while external services group by `source`. The homepage demo has its own display rules; its captions are not SDK fields.
 
-Keep inclusive durations nested: the sum of the dependency spans must not
-exceed the server span, which must not exceed the client span. Set `timestamp`
-on every span of a trace. A server normally captures all of its spans after the
-request has finished, and using capture time for each timestamp would collapse
-them onto one instant, leaving the waterfall with no chronological axis. A
-single-span request needs no correlation ID or additional spans, but still
-requires all seven fields: `event`, `label`, `source`, `operation_type`,
-`span_kind`, an explicit start `timestamp`, and measured `latency_ms`. An `http`
-server span also requires `http_method` and either `status_code` or a nonblank
-`error`/`error_code` when a network failure produced no response.
+Send related spans contiguously in dependency → backend → edge order. Record actual starts and inclusive durations so the waterfall can reconstruct timing. Child intervals belong within the measured parent, but overlapping calls may sum to more than their parent. Do not alter real measurements to make the totals fit. A single complete server span needs no other tiers or correlation ID.
 
 A server cannot measure a browser's round trip. If you emit the edge span from
 your backend, make it the widest interval you actually measured — the full
@@ -278,6 +269,7 @@ server-side hop including routing and middleware — and let the server span
 cover only the handler. Do not invent a client round trip, and do not drop
 `latency_ms` to sidestep the problem: missing durations are rejected. If you
 have nothing wider than the handler to report, send the server span alone.
+If an outer proxy supplies timing, use only values overwritten by that trusted proxy and received through the expected path. Label the result as server-side, not browser or CDN latency.
 
 Two cautions. `source` is part of the metric aggregation grain, so when you
 derive it from `Origin` or `Referer`, match those caller-controlled values
@@ -299,46 +291,7 @@ backend-only HMAC; do not send a raw email address. Keep a separate
 installation identifier such as `device_id` in `properties` when device-level
 investigation matters.
 
-Send application failures with first-class outcome fields and keep the full
-stack trace in `properties`:
-
-```python
-import traceback
-from datetime import datetime, timezone
-from time import perf_counter
-
-started_at = datetime.now(timezone.utc)
-started = perf_counter()
-try:
-    submit_order()
-except Exception as exc:
-    client.capture(
-        {
-            "event": "http",
-            "source": "backend-a",
-            "operation_type": "route.handler",
-            "span_kind": "server",
-            "timestamp": started_at,
-            "latency_ms": (perf_counter() - started) * 1000,
-            "label": "/checkout",
-            "http_method": "POST",
-            "status_code": 500,
-            "error": str(exc),
-            "error_code": type(exc).__name__,
-            "distinct_id": "usr_7f3a91c2",
-            "properties": {
-                "exception_type": type(exc).__name__,
-                "stack_trace": "".join(
-                    traceback.format_exception(type(exc), exc, exc.__traceback__)
-                ),
-                "cause": str(exc.__cause__) if exc.__cause__ else "",
-            },
-        }
-    )
-```
-
-`properties` is opaque and does not set `is_error`. Always send `error`,
-`error_code`, or a `status_code` of 400 or greater with diagnostic properties.
+Capture the actual HTTP status once the framework selects it. If no response exists, omit `status_code` and send a stable `error_code` such as `UPSTREAM_TIMEOUT` or a redacted nonblank `error`. A status of 400 or higher, `error`, or `error_code` marks failure; `exception` and `properties` alone do not. Only include redacted diagnostics in `properties`. Handle capture failures separately so they cannot replace the response or mask the original exception.
 
 For S3, a provider alias such as `ovh-s3`, `aws-s3`, or `minio` creates one
 provider station. Prefix it as `<bucket>.<provider>` only when the map should

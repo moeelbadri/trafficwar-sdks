@@ -9,6 +9,12 @@ Official server-side SDKs for sending events to
 These packages target trusted backend processes. They send bare arrays to
 `https://ingest.trafficwar.tech/v1/server/batch`, never the browser/CORS routes.
 
+## Integrate with a coding agent
+
+Install the SDK and configure `TRAFFICWAR_API_KEY` in the server environment. Point your agent at the [Node integration guide](packages/node/AGENTS.md) or [Python integration checklist](packages/python/README.md#ai-assisted-integration) before it writes hooks. The Node guide also ships at `node_modules/@trafficwar/node/AGENTS.md`; link it in your application's own guidance because agents may not read dependency instructions automatically.
+
+> Read the TrafficWar integration guide for the installed SDK. Instrument selected routes using the framework's matched route templates and real start, duration, and outcome. Start with one backend span; add only spans you can measure. Keep telemetry failures from changing application behavior. Verify with the real SDK and fake ingest, without production credentials.
+
 ## Node.js
 
 ```bash
@@ -52,42 +58,7 @@ Use a stable pseudonymous `distinct_id` derived by the application backend,
 not a raw email address. Keep a separate device identifier in `properties`
 when the same actor may use multiple devices.
 
-Application failures should keep their first-class outcome fields and place
-the complete stack trace in `properties`:
-
-```ts
-const requestStartedAt = new Date();
-const started = performance.now();
-try {
-  await submitOrder();
-} catch (caught) {
-  const error = caught instanceof Error ? caught : new Error(String(caught));
-
-  trafficwar.capture({
-    event: "http",
-    label: "Checkout",
-    path: "/v1/checkout",
-    source: "backend-a",
-    span_kind: "server",
-    operation_type: "route.handler",
-    timestamp: requestStartedAt,
-    latency_ms: performance.now() - started,
-    http_method: "POST",
-    status_code: 500,
-    error: error.message,
-    error_code: "CHECKOUT_FAILED",
-    distinct_id: "usr_7f3a91c2",
-    properties: {
-      exception_type: error.name,
-      stack_trace: error.stack ?? error.message,
-      cause: "connection deadline exceeded",
-    },
-  });
-}
-```
-
-Properties alone do not set `is_error`; send `error`, `error_code`, or an
-error `status_code` as shown above.
+For failures, report the real response status, or a nonblank `error` or `error_code` if no response exists. Put only redacted diagnostics in `properties`; properties and `exception` do not set `is_error`. A capture failure must not replace the application's response or exception.
 
 Pass `debug: true` to the constructor to print safe batch lifecycle logs with
 `console.debug`. Debug logging is disabled by default.
@@ -109,11 +80,6 @@ client is discarded: server deletion does not clear it, but after SDK restart
 an observed pair can register again. `verbose: true` logs successful new-pair
 registrations only. Debug and verbose remain off by default. See the
 [Node README](packages/node/README.md) for lifecycle and limits.
-
-For AI-assisted integration, read the [Node agent guide](packages/node/AGENTS.md).
-It is included in the npm package as `node_modules/@trafficwar/node/AGENTS.md`.
-Link it from the application's own `AGENTS.md`; dependency guidance may not
-be loaded automatically.
 
 ## Synchronous Python
 
@@ -248,11 +214,7 @@ and the backend `http` server span. If an incoming request has no trusted
 `Origin` or `Referer`, use a stable caller such as `web-direct`; never
 substitute the API `Host` header.
 
-Emit dependency spans first and the edge span last, keep inclusive durations
-nested so that the dependency total does not exceed the server span and the
-server span does not exceed the client span, and set `timestamp` to the actual start of
-every span, not its capture time after completion. Full runnable trace examples are in
-[`packages/node`](packages/node) and [`packages/python`](packages/python).
+Send related spans contiguously in dependency → backend → edge order. Use actual start times and inclusive durations, even when overlapping dependencies sum to more than their parent. Do not invent an edge span for a browser round trip the server did not measure. See the trace fixtures in the [Node](packages/node/README.md#send-a-complete-trace) and [Python](packages/python/README.md#asynchronous-client) guides.
 
 For S3, a provider alias such as `ovh-s3`, `aws-s3`, or `minio` creates one
 provider station. Prefix it as `<bucket>.<provider>` only when the map should
