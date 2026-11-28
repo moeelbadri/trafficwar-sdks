@@ -60,7 +60,7 @@ class Event(_RequiredEvent, total=False):
     error: str
     """Nonblank, redacted failure message; can stand in for a missing response status."""
     exception: str
-    """Optional exception text. Does not classify an event as an error on its own."""
+    """Legacy server fallback for error. Does not satisfy SDK HTTP outcome validation."""
     error_code: str
     """Stable failure code, e.g. UPSTREAM_TIMEOUT, including when no response exists."""
     status_code: int

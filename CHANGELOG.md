@@ -4,6 +4,10 @@ All notable changes to the TrafficWar server SDKs are documented here.
 
 ## Unreleased
 
+## 5.0.1 (Node.js) / 2.0.1 (Python) - 2026-11-28
+
+- Clarify AI-assisted integration and document all event fields. Explain route versus source and destination, measured timing, trace order, and how to preserve application outcomes when capture fails. No runtime behavior changes.
+
 ## 5.0.0 (Node.js) / 2.0.0 (Python) - 2026-11-17
 
 - **Breaking (Node.js and Python):** require `event`, `label`, `source`,

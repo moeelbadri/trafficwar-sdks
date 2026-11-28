@@ -58,7 +58,7 @@ Use a stable pseudonymous `distinct_id` derived by the application backend,
 not a raw email address. Keep a separate device identifier in `properties`
 when the same actor may use multiple devices.
 
-For failures, report the real response status, or a nonblank `error` or `error_code` if no response exists. Put only redacted diagnostics in `properties`; properties and `exception` do not set `is_error`. A capture failure must not replace the application's response or exception.
+For failures, report the real response status, or a nonblank `error` or `error_code` if no response exists. Put only redacted diagnostics in `properties`; they do not set `is_error`. The legacy `exception` field does not satisfy SDK HTTP outcome validation. A capture failure must not replace the application's response or exception.
 
 Pass `debug: true` to the constructor to print safe batch lifecycle logs with
 `console.debug`. Debug logging is disabled by default.

@@ -88,7 +88,7 @@ export interface TrafficWarEvent {
   http_method?: string;
   /** Nonblank, redacted failure message. Use this or `error_code` for HTTP failures without a response. */
   error?: string;
-  /** Optional exception text. Does not classify an event as an error on its own. */
+  /** Legacy server fallback for `error`. Does not satisfy SDK HTTP outcome validation; use `error` or `error_code`. */
   exception?: string;
   /** Stable, nonblank failure code, e.g. `UPSTREAM_TIMEOUT`. Does not need a fabricated status for a response-less failure. */
   error_code?: string;

@@ -291,7 +291,7 @@ backend-only HMAC; do not send a raw email address. Keep a separate
 installation identifier such as `device_id` in `properties` when device-level
 investigation matters.
 
-Capture the actual HTTP status once the framework selects it. If no response exists, omit `status_code` and send a stable `error_code` such as `UPSTREAM_TIMEOUT` or a redacted nonblank `error`. A status of 400 or higher, `error`, or `error_code` marks failure; `exception` and `properties` alone do not. Only include redacted diagnostics in `properties`. Handle capture failures separately so they cannot replace the response or mask the original exception.
+Capture the actual HTTP status once the framework selects it. If no response exists, omit `status_code` and send a stable `error_code` such as `UPSTREAM_TIMEOUT` or a redacted nonblank `error`. A status of 400 or higher, `error`, or `error_code` marks failure. The server accepts `exception` as a legacy fallback for an omitted `error`, but it does not satisfy SDK HTTP outcome validation. Only include redacted diagnostics in `properties`; they do not classify failures. Handle capture failures separately so they cannot replace the response or mask the original exception.
 
 For S3, a provider alias such as `ovh-s3`, `aws-s3`, or `minio` creates one
 provider station. Prefix it as `<bucket>.<provider>` only when the map should
