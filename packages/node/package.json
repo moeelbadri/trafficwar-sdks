@@ -1,6 +1,6 @@
 {
   "name": "@trafficwar/node",
-  "version": "5.0.1",
+  "version": "5.1.0",
   "description": "Official TrafficWar server-side SDK for Node.js",
   "author": "TrafficWar",
   "license": "MIT",
