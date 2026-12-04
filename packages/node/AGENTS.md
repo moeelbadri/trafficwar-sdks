@@ -26,6 +26,7 @@ Treat public telemetry as publication: even redacted route templates, statuses, 
 - Supply `onError` to observe background delivery and catalog failures. Await
   `close()` at graceful shutdown or the end of a short-lived job; do not close
   or flush the shared client on every request. Do not exit before shutdown finishes.
+- To replay prepared batches after a process restart, set `walDir` to a private persistent directory dedicated to this client and ingest destination. It does not persist events still in memory or catalog entries.
 - Omit `event_id` to use the generated UUIDv7. Do not reuse IDs across
   distinct events. Spans share `trace_id`, not `event_id`.
 - Supply `event`, `label`, `source`, `operation_type`, `span_kind`, `timestamp`, and `latency_ms` on every event. Identity strings must be non-blank; latency must be finite and nonnegative. Record the actual start before work and measure duration with a monotonic clock; there is no timestamp default. Do not fill missing measurements with capture time or zero to pass validation.

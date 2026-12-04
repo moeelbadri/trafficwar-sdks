@@ -1,5 +1,8 @@
 import { Buffer } from "node:buffer";
-import { gunzipSync } from "node:zlib";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { gunzipSync, gzipSync } from "node:zlib";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -121,6 +124,45 @@ function expectUuidV7(value: unknown): asserts value is string {
     /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
   );
 }
+
+it("replays saved gzip first and stages new captures while retrying an outage", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "trafficwar-wal-"));
+  const oldId = "01950000-0000-7000-8000-000000000001";
+  const oldBody = gzipSync(JSON.stringify([{ ...validEvent, event: "before-restart" }]));
+  try {
+    await writeFile(join(dir, `${oldId}.json.gz`), oldBody);
+    const calls: string[] = [];
+    const client = new TrafficWar({
+      apiKey: "test-key", walDir: dir, compression: "none", flushIntervalMs: 60_000,
+      fetch: async (_url, init) => {
+        const key = requestHeaders(init!).get("idempotency-key")!;
+        expect(requestHeaders(init!).get("content-encoding")).toBe("gzip");
+        expect(await readFile(join(dir, `${key}.json.gz`))).toEqual(bodyBuffer(init!));
+        calls.push(decodedEvents(init!)[0]!.event as string);
+        if (calls.length <= 4) {
+          expect(key).toBe(oldId);
+          expect(bodyBuffer(init!)).toEqual(oldBody);
+        }
+        if (calls.length === 1) {
+          client.capture({ ...validEvent, event: "during-outage" });
+          return makeResponse("Origin Down", { status: 521, raw: true });
+        }
+        if (calls.length === 2) {
+          expect(await readdir(dir)).toHaveLength(2);
+          throw new TypeError("connection refused");
+        }
+        if (calls.length === 3) return makeResponse("Origin Timeout", { status: 522, raw: true });
+        return successResponse(init!);
+      },
+    });
+    expect((await client.flush()).accepted).toBe(2);
+    await client.close();
+    expect(calls).toEqual([...Array(4).fill("before-restart"), "during-outage"]);
+    expect(await readdir(dir)).toEqual([]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 afterEach(() => {
   vi.useRealTimers();

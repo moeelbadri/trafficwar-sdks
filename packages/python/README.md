@@ -319,6 +319,16 @@ client = TrafficWar(
 
 The decoded JSON limit is 8 MiB and the transmitted-body limit is 2 MiB.
 
+Set `wal_dir` on `TrafficWar` or `AsyncTrafficWar` to a private directory on
+persistent storage, dedicated to one client and ingest destination. The client
+writes each prepared batch as `<id>.json.gz` before sending, regardless of the
+compression option. On startup (when the event loop starts the async client),
+saved batches send before new ones, using the filename as the idempotency key.
+Files are deleted only after a valid acknowledgement. Events still in memory
+can be lost on exit, and the existing queue limit still applies. Monitor disk
+space; old unacknowledged files are not evicted. Server deduplication is limited
+to the lifetime of its idempotency receipt.
+
 ## Shutdown
 
 Always call synchronous `close()` or await async `aclose()` during graceful
@@ -346,7 +356,7 @@ bounded retries. Idempotency is an internal delivery detail rather than part of
 the `capture` API.
 
 The SDK retries transport and timeout failures plus HTTP 408, 425, 500, 502,
-503, and 504 responses with exponential jitter and `Retry-After` support. The
+503, 504, 521, and 522 responses with exponential jitter and `Retry-After` support. The
 default is three retries after the initial attempt. A retryable response asking
 for more than 60 seconds is surfaced immediately as `ServerError`. HTTP 409 and
 quota HTTP 429 responses are never retried.

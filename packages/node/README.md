@@ -342,8 +342,8 @@ bytes, generated event IDs, and internal idempotency key stay stable across
 bounded retries. Idempotency is an internal delivery detail rather than part of
 the `capture` API.
 
-Transport failures, per-attempt timeouts, and HTTP 408, 425, 500, 502, 503, and
-504 use exponential full jitter. `Retry-After` is honored as a minimum delay
+Transport failures, per-attempt timeouts, and HTTP 408, 425, 500, 502, 503,
+504, 521, and 522 use exponential full jitter. `Retry-After` is honored as a minimum delay
 up to 60 seconds; larger values are surfaced immediately as API errors. HTTP
 409 and 429 are never retried.
 
@@ -351,6 +351,15 @@ An automatic delivery failure invokes optional `onError`. The handler is
 observational: the failed prepared batch remains queued. A later automatic
 attempt or `close` retries that same batch, and `close` surfaces an error if
 delivery still fails.
+
+Set `walDir` to a private directory on persistent storage, dedicated to one
+client and ingest destination. The client writes each prepared batch as
+`<id>.json.gz` before sending, even with `compression: "none"`. On startup it
+sends saved batches before new ones, reusing the filename as the idempotency
+key and deleting the file only after a valid acknowledgement. Events still
+in memory can be lost on exit, and the existing queue limit still applies.
+Monitor disk space; old unacknowledged files are not evicted. Server
+deduplication is limited to the lifetime of its idempotency receipt.
 
 ## Client options
 
@@ -362,6 +371,7 @@ delivery still fails.
 - `timeoutMs`: timeout for each attempt. Defaults to 30,000 ms, safely above
   TrafficWar's 10-second durable acknowledgement window.
 - `maxRetries`: retries after the first attempt. Defaults to 3.
+- `walDir`: optional directory for durable batch replay. Off by default.
 - `compression`: `"auto"`, `"gzip"`, or `"none"`. Defaults to `"auto"`.
 - `compressionThresholdBytes`: gzip threshold in auto mode. Defaults to 1024.
 - `flushIntervalMs`: delay from the first pending event to automatic flush.

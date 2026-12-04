@@ -5,6 +5,7 @@ import warnings
 from collections import deque
 from contextlib import suppress
 from itertools import islice
+from pathlib import Path
 from types import TracebackType
 from typing import Any, Optional
 
@@ -46,6 +47,7 @@ class AsyncTrafficWar(BaseTrafficWar):
         max_queue_size: int = DEFAULT_MAX_QUEUE_SIZE,
         on_error: Optional[ErrorHandler] = None,
         http_client: Optional[httpx.AsyncClient] = None,
+        wal_dir: Optional[str | Path] = None,
     ) -> None:
         super().__init__(
             api_key,
@@ -57,6 +59,7 @@ class AsyncTrafficWar(BaseTrafficWar):
             flush_interval=flush_interval,
             max_queue_size=max_queue_size,
             on_error=on_error,
+            wal_dir=wal_dir,
         )
         if http_client is not None and not isinstance(http_client, httpx.AsyncClient):
             raise ValidationError("http_client must be an httpx.AsyncClient")
@@ -70,7 +73,7 @@ class AsyncTrafficWar(BaseTrafficWar):
         self._pending_count = 0
         self._prepared: Optional[PreparedRequest] = None
         self._deadline: Optional[float] = None
-        self._immediate = False
+        self._immediate = bool(self._wal_files)
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._lock: Optional[asyncio.Lock] = None
         self._wake: Optional[asyncio.Event] = None
@@ -80,6 +83,10 @@ class AsyncTrafficWar(BaseTrafficWar):
         self._worker_stop = False
         self._closing = False
         self._closed = False
+        if self._wal_files:
+            with suppress(RuntimeError):  # Construction outside a loop remains supported.
+                asyncio.get_running_loop()
+                self._ensure_runtime()
 
     async def capture(self, event_or_events: EventInput) -> None:
         """Validate, snapshot, and enqueue one event or a non-empty iterable."""
@@ -216,7 +223,7 @@ class AsyncTrafficWar(BaseTrafficWar):
             async with lock:
                 if self._worker_stop:
                     return
-                if self._pending_count == 0:
+                if self._pending_count == 0 and not self._wal_files:
                     self._deadline = None
                     self._immediate = False
                     wake.clear()
@@ -267,23 +274,33 @@ class AsyncTrafficWar(BaseTrafficWar):
 
         try:
             while True:
+                if self._wal_dir is not None:
+                    await self._stage_wal()
                 async with lock:
-                    if self._pending_count == 0:
+                    if self._pending_count == 0 and not self._wal_files:
                         succeeded = True
                         return FlushResult(accepted=accepted, batches=tuple(batches))
                     prepared = self._prepared
+                    wal = self._wal_files[0] if self._wal_files else None
 
-                if prepared is None:
+                if wal is not None:
+                    prepared = await asyncio.to_thread(self._read_wal, wal[0])
+                elif self._wal_dir is not None:
+                    # A capture arrived after the staging snapshot.
+                    continue
+                elif prepared is None:
                     prepared = await self._prepare_next_batch()
 
                 result = await self._send(prepared)
+                if wal is not None:
+                    await asyncio.to_thread(wal[0].unlink)
+                    self._wal_files.popleft()
                 async with lock:
-                    if self._prepared is not prepared:
-                        raise RuntimeError("TrafficWar prepared batch state is inconsistent")
                     self._prepared = None
-                    self._pending_count -= len(prepared.events)
-                    for event in prepared.events:
-                        self._pending_event_ids.remove(event["event_id"])
+                    if wal is None or not wal[1]:
+                        self._pending_count -= len(prepared.events)
+                        for event in prepared.events:
+                            self._pending_event_ids.remove(event["event_id"])
                 accepted += result.accepted
                 batches.append(result)
         finally:
@@ -291,11 +308,17 @@ class AsyncTrafficWar(BaseTrafficWar):
                 if self._drain_task is current:
                     self._drain_task = None
                 self._immediate = succeeded and self._pending_count >= MAX_BATCH_EVENTS
-                if self._pending_count == 0 or self._immediate:
+                if (self._pending_count == 0 and not self._wal_files) or self._immediate:
                     self._deadline = None
                 elif not self._closed and not self._closing and not self._worker_stop:
                     self._deadline = self._runtime_loop().time() + self.flush_interval
                 wake.set()
+
+    async def _stage_wal(self) -> None:
+        async with self._runtime_lock():
+            remaining = len(self._queue)
+        while remaining > 0:
+            remaining -= len((await self._prepare_next_batch()).events)
 
     async def _prepare_next_batch(self) -> PreparedRequest:
         lock = self._runtime_lock()
@@ -305,6 +328,8 @@ class AsyncTrafficWar(BaseTrafficWar):
             queued = list(islice(self._queue, 0, MAX_BATCH_EVENTS))
 
         prepared = await asyncio.to_thread(self._prepare_queued_batch, queued)
+        if self._wal_dir is not None:
+            await asyncio.to_thread(self._persist_wal, prepared)
         async with lock:
             if self._prepared is not None:
                 return self._prepared
@@ -312,7 +337,8 @@ class AsyncTrafficWar(BaseTrafficWar):
                 actual = self._queue.popleft()
                 if actual is not expected:
                     raise RuntimeError("TrafficWar queue order is inconsistent")
-            self._prepared = prepared
+            if self._wal_dir is None:
+                self._prepared = prepared
             return prepared
 
     def _report_background_error(self, error: Exception) -> None:
@@ -323,6 +349,8 @@ class AsyncTrafficWar(BaseTrafficWar):
 
     async def _send(self, prepared: PreparedRequest) -> IngestResult:
         for attempt in range(self.max_retries + 1):
+            if attempt and self._wal_dir is not None:
+                await self._stage_wal()
             request = self._request(prepared)
             try:
                 response = await self._client.send(
@@ -394,7 +422,7 @@ class AsyncTrafficWar(BaseTrafficWar):
 
             while True:
                 async with lock:
-                    if self._pending_count == 0:
+                    if self._pending_count == 0 and not self._wal_files:
                         break
                     drain_task = self._start_drain_locked()
                 result = await asyncio.shield(drain_task)
@@ -410,7 +438,7 @@ class AsyncTrafficWar(BaseTrafficWar):
             async with lock:
                 self._closing = False
                 self._worker_stop = False
-                if self._pending_count > 0:
+                if self._pending_count > 0 or self._wal_files:
                     self._deadline = loop.time() + self.flush_interval
                 if self._worker_task is None or self._worker_task.done():
                     self._worker_task = loop.create_task(self._worker_loop())
@@ -433,6 +461,8 @@ class AsyncTrafficWar(BaseTrafficWar):
             raise RuntimeError("AsyncTrafficWar client is closed")
         if self._closing:
             raise RuntimeError("AsyncTrafficWar client is closing")
+        if self._wal_files:
+            self._ensure_runtime()
         return self
 
     async def __aexit__(

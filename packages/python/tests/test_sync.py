@@ -3,6 +3,7 @@ import json
 import threading
 import time
 import uuid
+from pathlib import Path
 from typing import Any, Callable
 
 import httpx
@@ -43,6 +44,38 @@ def success(request: httpx.Request, suffix: str = "ok") -> httpx.Response:
             "ingest_id": f"ing_{suffix}",
         },
     )
+
+
+def test_wal_stages_before_post_and_keeps_unacknowledged_batch(tmp_path: Path) -> None:
+    attempts: list[tuple[str, bytes]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        key = request.headers["idempotency-key"]
+        assert request.headers["content-encoding"] == "gzip"
+        assert (tmp_path / f"{key}.json.gz").read_bytes() == request.content
+        attempts.append((key, request.content))
+        if len(attempts) == 1:
+            client.capture({**VALID_EVENT, "event": "during-outage"})
+            return httpx.Response(521)
+        if len(attempts) == 2:
+            assert len(list(tmp_path.glob("*.json.gz"))) == 2
+            raise httpx.ConnectError("connection refused")
+        if len(attempts) == 3:
+            return httpx.Response(522)
+        if len(attempts) == 4:
+            raise httpx.ConnectError("outage continues")
+        return success(request)
+
+    client, http = make_client(handler, wal_dir=tmp_path)
+    client.capture(VALID_EVENT)
+    with pytest.raises(TransportError):
+        client.flush()
+    assert attempts == [attempts[0]] * 4
+    assert len(list(tmp_path.glob("*.json.gz"))) == 2
+    assert client.close().accepted == 2
+    assert attempts[4] == attempts[0]
+    assert not list(tmp_path.iterdir())
+    http.close()
 
 
 def make_client(

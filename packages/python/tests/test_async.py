@@ -4,6 +4,7 @@ import json
 import threading
 import uuid
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -42,6 +43,34 @@ def success(request: httpx.Request, suffix: str = "async") -> httpx.Response:
             "ingest_id": f"ing_{suffix}",
         },
     )
+
+
+@pytest.mark.asyncio
+async def test_async_wal_replays_original_bytes_before_new_batches(tmp_path: Path) -> None:
+    old_id = "01950000-0000-7000-8000-000000000001"
+    old_body = gzip.compress(json.dumps([{**VALID_EVENT, "event": "before-restart"}]).encode())
+    (tmp_path / f"{old_id}.json.gz").write_bytes(old_body)
+    calls: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        key = request.headers["idempotency-key"]
+        assert (tmp_path / f"{key}.json.gz").read_bytes() == request.content
+        calls.append(decoded_events(request)[0]["event"])
+        if len(calls) <= 2:
+            assert (key, request.content) == (old_id, old_body)
+        if len(calls) == 1:
+            await client.capture({**VALID_EVENT, "event": "during-outage"})
+            return httpx.Response(522)
+        if len(calls) == 2:
+            assert len(list(tmp_path.glob("*.json.gz"))) == 2
+        return success(request)
+
+    client, http = make_client(handler, wal_dir=tmp_path)
+    assert (await client.flush()).accepted == 2
+    await client.aclose()
+    await http.aclose()
+    assert calls == ["before-restart", "before-restart", "during-outage"]
+    assert not list(tmp_path.iterdir())
 
 
 def make_client(

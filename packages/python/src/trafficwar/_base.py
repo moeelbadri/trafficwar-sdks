@@ -2,14 +2,17 @@ import gzip
 import io
 import json
 import math
+import os
 import random
 import re
 import time
 import uuid
+from collections import deque
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-from typing import Any, Optional, cast
+from pathlib import Path
+from typing import Any, Optional, Union, cast
 from urllib.parse import urlsplit
 
 import httpx
@@ -41,7 +44,8 @@ DEFAULT_COMPRESSION_THRESHOLD = 1024
 MAX_RETRY_AFTER_SECONDS = 60.0
 MAX_RESPONSE_BODY_CHARS = 4096
 
-RETRYABLE_STATUS_CODES = frozenset({408, 425, 500, 502, 503, 504})
+RETRYABLE_STATUS_CODES = frozenset({408, 425, 500, 502, 503, 504, 521, 522})
+WAL_SUFFIX = ".json.gz"
 STRING_FIELDS = frozenset(
     {
         "event_id",
@@ -99,6 +103,7 @@ class BaseTrafficWar:
         flush_interval: float = DEFAULT_FLUSH_INTERVAL,
         max_queue_size: int = DEFAULT_MAX_QUEUE_SIZE,
         on_error: Optional[ErrorHandler] = None,
+        wal_dir: Optional[Union[str, Path]] = None,
     ) -> None:
         self.api_key = self._validate_api_key(api_key)
         self.base_url = self._validate_base_url(base_url)
@@ -109,6 +114,59 @@ class BaseTrafficWar:
         self.flush_interval = self._validate_flush_interval(flush_interval)
         self.max_queue_size = self._validate_max_queue_size(max_queue_size)
         self._on_error = self._validate_on_error(on_error)
+        self._wal_files: deque[tuple[Path, bool]] = deque()
+        self._wal_dir = Path(wal_dir).absolute() if wal_dir is not None else None
+        if self._wal_dir is not None:
+            self._wal_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            self._wal_files.extend(
+                (path, True)
+                for path in sorted(self._wal_dir.iterdir())
+                if path.name.endswith(WAL_SUFFIX)
+                and UUID_RE.fullmatch(path.name[: -len(WAL_SUFFIX)])
+                and not path.is_symlink()
+                and path.is_file()
+            )
+
+    def _persist_wal(self, prepared: PreparedRequest) -> None:
+        directory = self._wal_dir
+        assert directory is not None
+        path = directory / f"{prepared.idempotency_key}{WAL_SUFFIX}"
+        temp = directory / f".{prepared.idempotency_key}.part"
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as file:
+                file.write(prepared.body)
+                file.flush()
+                os.fsync(file.fileno())
+            temp.replace(path)
+            if os.name == "posix":
+                fd = os.open(directory, os.O_RDONLY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+        finally:
+            temp.unlink(missing_ok=True)
+        self._wal_files.append((path, False))
+
+    @staticmethod
+    def _read_wal(path: Path) -> PreparedRequest:
+        body = path.read_bytes()
+        with gzip.GzipFile(fileobj=io.BytesIO(body)) as stream:
+            decoded = stream.read(MAX_DECODED_BODY_BYTES + 1)
+        if len(decoded) > MAX_DECODED_BODY_BYTES:
+            raise ValidationError("TrafficWar WAL batch exceeds the decoded size limit")
+        events = json.loads(decoded)
+        if not isinstance(events, list) or not events:
+            raise ValidationError("Invalid TrafficWar WAL batch")
+        return PreparedRequest(
+            path="/v1/server/batch",
+            body=body,
+            idempotency_key=path.name[: -len(WAL_SUFFIX)],
+            content_encoding="gzip",
+            expected_accepted=len(events),
+            events=tuple(events),
+        )
 
     @staticmethod
     def _validate_api_key(api_key: str) -> str:
@@ -410,10 +468,15 @@ class BaseTrafficWar:
         if len(decoded) > MAX_DECODED_BODY_BYTES:
             raise _PreparedRequestTooLarge("decoded")
 
-        use_gzip = self.compression == "gzip" or (
-            self.compression == "auto"
-            and (
-                len(decoded) >= self.compression_threshold or len(decoded) > MAX_ENCODED_BODY_BYTES
+        use_gzip = (
+            self._wal_dir is not None
+            or self.compression == "gzip"
+            or (
+                self.compression == "auto"
+                and (
+                    len(decoded) >= self.compression_threshold
+                    or len(decoded) > MAX_ENCODED_BODY_BYTES
+                )
             )
         )
         body = self._gzip(decoded) if use_gzip else decoded

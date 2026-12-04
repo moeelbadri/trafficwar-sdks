@@ -129,6 +129,8 @@ export interface TrafficWarOptions extends TrafficWarQueueOptions {
   verbose?: boolean;
   timeoutMs?: number;
   maxRetries?: number;
+  /** Private directory dedicated to this client and destination. */
+  walDir?: string;
   compression?: CompressionMode;
   compressionThresholdBytes?: number;
   fetch?: TrafficWarFetch;

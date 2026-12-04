@@ -1,4 +1,7 @@
-import { gzip } from "node:zlib";
+import { mkdir, open, readdir, readFile, rename, unlink } from "node:fs/promises";
+import { join, resolve } from "node:path";
+import { promisify } from "node:util";
+import { gunzip, gzip } from "node:zlib";
 
 import {
   TrafficWarApiError,
@@ -37,6 +40,9 @@ export const TRAFFICWAR_MAX_DECODED_BODY_BYTES = 8 * 1024 * 1024;
 const SDK_VERSION = packageMetadata.version;
 const DEFAULT_COMPRESSION_THRESHOLD_BYTES = 1024;
 const RETRYABLE_STATUSES = new Set([408, 425, 500, 502, 503, 504]);
+const WAL_SUFFIX = ".json.gz";
+const WAL_NAME = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\.json\.gz$/i;
+const decompress = promisify(gunzip);
 const RETRY_BASE_DELAY_MS = 250;
 const RETRY_MAX_DELAY_MS = 10_000;
 const MAX_RETRY_AFTER_SECONDS = 60;
@@ -506,6 +512,9 @@ export class TrafficWar {
   readonly #fetch: TrafficWarFetch;
   readonly #onError: TrafficWarErrorHandler | undefined;
   readonly #catalog: ObservedCatalog;
+  readonly #walDir: string | undefined;
+  #walFiles: string[] | undefined;
+  #walReplayCount = 0;
 
   readonly #queue: NormalizedEvent[] = [];
   readonly #pendingEventIds = new Set<string>();
@@ -551,6 +560,13 @@ export class TrafficWar {
       100,
     );
     this.compression = validateCompression(options.compression);
+    if (options.walDir !== undefined &&
+        (typeof options.walDir !== "string" || !options.walDir.trim())) {
+      throw new TrafficWarValidationError("walDir must be a non-empty directory path", {
+        path: "options.walDir",
+      });
+    }
+    this.#walDir = options.walDir === undefined ? undefined : resolve(options.walDir);
     this.compressionThresholdBytes = validateIntegerOption(
       "compressionThresholdBytes",
       options.compressionThresholdBytes,
@@ -604,6 +620,7 @@ export class TrafficWar {
       error => this.#reportCatalogError(error),
       this.verbose,
     );
+    if (this.#walDir) this.#startBackgroundDrain();
   }
 
   #reportCatalogError(error: unknown): void {
@@ -820,7 +837,7 @@ export class TrafficWar {
           for (const batch of result.batches) {
             batches.push(batch);
           }
-        } while (this.#pendingCount > 0);
+        } while (this.#hasPending());
 
         await this.#catalog.close();
         this.#clearTimer();
@@ -836,7 +853,7 @@ export class TrafficWar {
           this.#closePromise = undefined;
         }
         this.#closing = false;
-        if (!this.#closed && this.#pendingCount > 0) {
+        if (!this.#closed && this.#hasPending()) {
           this.#ensureTimer();
         }
       }
@@ -845,11 +862,16 @@ export class TrafficWar {
     return closing;
   }
 
+  #hasPending(): boolean {
+    return this.#pendingCount > 0 ||
+      (this.#walDir !== undefined && (this.#walFiles === undefined || this.#walFiles.length > 0));
+  }
+
   #ensureTimer(): void {
     if (
       this.#closed ||
       this.#closing ||
-      this.#pendingCount === 0 ||
+      !this.#hasPending() ||
       this.#timer !== undefined
     ) {
       return;
@@ -887,7 +909,7 @@ export class TrafficWar {
     this.#backgroundScheduled = true;
     queueMicrotask(() => {
       this.#backgroundScheduled = false;
-      if (!this.#closed && this.#pendingCount > 0) {
+      if (!this.#closed && this.#hasPending()) {
         this.#observeBackgroundDrain(this.#startDrain());
       }
     });
@@ -952,7 +974,7 @@ export class TrafficWar {
         if (this.#drainPromise === drain) {
           this.#drainPromise = undefined;
         }
-        if (this.#pendingCount === 0) {
+        if (!this.#hasPending()) {
           this.#clearTimer();
         } else if (!this.#closed) {
           this.#ensureTimer();
@@ -967,22 +989,64 @@ export class TrafficWar {
     const batches: IngestResult[] = [];
     let accepted = 0;
 
-    while (this.#pendingCount > 0) {
-      const batch =
-        this.#preparedBatch ?? (await this.#prepareNextBatch());
-      this.#preparedBatch = batch;
+    const dir = this.#walDir;
+    if (dir && !this.#walFiles) {
+      await mkdir(dir, { recursive: true, mode: 0o700 });
+      this.#walFiles = (await readdir(dir, { withFileTypes: true }))
+        .filter(entry => entry.isFile() && WAL_NAME.test(entry.name))
+        .map(entry => entry.name).sort();
+      this.#walReplayCount = this.#walFiles.length;
+    }
 
+    while (this.#hasPending()) {
+      let batch: PreparedBatch;
+      let file: string | undefined;
+      if (dir) {
+        await this.#stageWal();
+        const name = this.#walFiles![0]!;
+        file = join(dir, name);
+        const body = await readFile(file);
+        const decoded = await decompress(body, {
+          maxOutputLength: TRAFFICWAR_MAX_DECODED_BODY_BYTES,
+        });
+        const events: unknown = JSON.parse(decoded.toString("utf8"));
+        if (!Array.isArray(events) || events.length === 0) {
+          throw new TrafficWarValidationError("Invalid TrafficWar WAL batch");
+        }
+        batch = { body, events, contentEncoding: "gzip", idempotencyKey: name.slice(0, -WAL_SUFFIX.length) };
+      } else {
+        batch = this.#preparedBatch ?? (await this.#prepareNextBatch());
+        this.#preparedBatch = batch;
+      }
       const result = await this.#send(batch);
-      for (const event of batch.events) {
-        this.#pendingEventIds.delete(event.event_id as string);
+      const replayed = file !== undefined && this.#walReplayCount > 0;
+      if (file !== undefined) {
+        await unlink(file);
+        this.#walFiles!.shift();
+      }
+      if (replayed) {
+        this.#walReplayCount--;
+      } else {
+        for (const event of batch.events) {
+          this.#pendingEventIds.delete(event.event_id as string);
+        }
+        this.#pendingCount -= batch.events.length;
       }
       this.#preparedBatch = undefined;
-      this.#pendingCount -= batch.events.length;
       accepted += result.accepted;
       batches.push(result);
     }
 
     return { accepted, batches };
+  }
+
+  async #stageWal(): Promise<void> {
+    if (!this.#walDir) return;
+    let remaining = this.#queue.length;
+    while (remaining > 0) {
+      const batch = await this.#prepareNextBatch();
+      remaining -= batch.events.length;
+    }
   }
 
   async #prepareNextBatch(): Promise<PreparedBatch> {
@@ -998,9 +1062,32 @@ export class TrafficWar {
         const prepared = await prepareRequest(
           events,
           idempotencyKey,
-          this.compression,
+          this.#walDir ? "gzip" : this.compression,
           this.compressionThresholdBytes,
         );
+        if (this.#walDir) {
+          const name = `${idempotencyKey}${WAL_SUFFIX}`;
+          const temp = join(this.#walDir, `.${idempotencyKey}.part`);
+          const file = await open(temp, "wx", 0o600);
+          try {
+            try {
+              await file.writeFile(prepared.body);
+              await file.sync();
+            } finally {
+              await file.close();
+            }
+            await rename(temp, join(this.#walDir, name));
+            if (process.platform !== "win32") {
+              const directory = await open(this.#walDir, "r");
+              try { await directory.sync(); }
+              finally { await directory.close(); }
+            }
+          } catch (error) {
+            await unlink(temp).catch(() => undefined);
+            throw error;
+          }
+          this.#walFiles!.push(name);
+        }
         this.#queue.splice(0, count);
         const batch = { ...prepared, events, idempotencyKey };
         this.#debugLog("batch prepared", {
@@ -1057,6 +1144,7 @@ export class TrafficWar {
     let sawTimeout = false;
 
     for (let attempt = 0; attempt <= this.maxRetries; attempt += 1) {
+      if (attempt > 0 && this.#walDir) await this.#stageWal();
       if (signal?.aborted) {
         throw new TrafficWarConnectionError(
           "TrafficWar request was aborted",
@@ -1162,7 +1250,8 @@ export class TrafficWar {
       }
 
       if (
-        RETRYABLE_STATUSES.has(result.response.status) &&
+        (RETRYABLE_STATUSES.has(result.response.status) ||
+          result.response.status === 521 || result.response.status === 522) &&
         attempt < this.maxRetries
       ) {
         const retryAfter = retryAfterSeconds(result.response, parsed);
