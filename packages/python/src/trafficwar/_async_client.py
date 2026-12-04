@@ -71,7 +71,6 @@ class AsyncTrafficWar(BaseTrafficWar):
         self._queue: deque[dict[str, Any]] = deque()
         self._pending_event_ids: set[str] = set()
         self._pending_count = 0
-        self._prepared: Optional[PreparedRequest] = None
         self._deadline: Optional[float] = None
         self._immediate = bool(self._wal_files)
         self._loop: Optional[asyncio.AbstractEventLoop] = None
@@ -274,30 +273,29 @@ class AsyncTrafficWar(BaseTrafficWar):
 
         try:
             while True:
-                if self._wal_dir is not None:
-                    await self._stage_wal()
+                await self._stage_wal()
                 async with lock:
                     if self._pending_count == 0 and not self._wal_files:
                         succeeded = True
                         return FlushResult(accepted=accepted, batches=tuple(batches))
-                    prepared = self._prepared
                     wal = self._wal_files[0] if self._wal_files else None
 
-                if wal is not None:
-                    prepared = await asyncio.to_thread(self._read_wal, wal[0])
-                elif self._wal_dir is not None:
+                if wal is None:
                     # A capture arrived after the staging snapshot.
                     continue
-                elif prepared is None:
-                    prepared = await self._prepare_next_batch()
+                try:
+                    prepared = await asyncio.to_thread(self._read_wal, wal[0])
+                except FileNotFoundError:
+                    if not wal[1]:
+                        raise
+                    self._wal_files.popleft()
+                    continue
 
                 result = await self._send(prepared)
-                if wal is not None:
-                    await asyncio.to_thread(wal[0].unlink)
-                    self._wal_files.popleft()
+                await asyncio.to_thread(wal[0].unlink, missing_ok=True)
+                self._wal_files.popleft()
                 async with lock:
-                    self._prepared = None
-                    if wal is None or not wal[1]:
+                    if not wal[1]:
                         self._pending_count -= len(prepared.events)
                         for event in prepared.events:
                             self._pending_event_ids.remove(event["event_id"])
@@ -323,22 +321,15 @@ class AsyncTrafficWar(BaseTrafficWar):
     async def _prepare_next_batch(self) -> PreparedRequest:
         lock = self._runtime_lock()
         async with lock:
-            if self._prepared is not None:
-                return self._prepared
             queued = list(islice(self._queue, 0, MAX_BATCH_EVENTS))
 
         prepared = await asyncio.to_thread(self._prepare_queued_batch, queued)
-        if self._wal_dir is not None:
-            await asyncio.to_thread(self._persist_wal, prepared)
+        await asyncio.to_thread(self._persist_wal, prepared)
         async with lock:
-            if self._prepared is not None:
-                return self._prepared
             for expected in prepared.events:
                 actual = self._queue.popleft()
                 if actual is not expected:
                     raise RuntimeError("TrafficWar queue order is inconsistent")
-            if self._wal_dir is None:
-                self._prepared = prepared
             return prepared
 
     def _report_background_error(self, error: Exception) -> None:
@@ -349,7 +340,7 @@ class AsyncTrafficWar(BaseTrafficWar):
 
     async def _send(self, prepared: PreparedRequest) -> IngestResult:
         for attempt in range(self.max_retries + 1):
-            if attempt and self._wal_dir is not None:
+            if attempt:
                 await self._stage_wal()
             request = self._request(prepared)
             try:

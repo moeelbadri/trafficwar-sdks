@@ -6,8 +6,9 @@ All notable changes to the TrafficWar server SDKs are documented here.
 
 ## 5.1.0 (Node.js) / 2.1.0 (Python) - 2026-12-04
 
-- Add opt-in gzip batch persistence and startup replay via `walDir` (Node.js)
-  and `wal_dir` (Python). Retry HTTP 521 and 522 ingest responses.
+- Always save prepared batches as gzip before sending and replay them on startup.
+  Override the storage directory with `walDir` (Node.js) or `wal_dir` (Python).
+  Retry HTTP 521 and 522 ingest responses.
 
 ## 5.0.1 (Node.js) / 2.0.1 (Python) - 2026-11-28
 

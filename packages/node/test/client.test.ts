@@ -1,7 +1,8 @@
 import { Buffer } from "node:buffer";
 import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { gunzipSync, gzipSync } from "node:zlib";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -112,10 +113,13 @@ function deferred<T>(): {
   return { promise, resolve, reject };
 }
 
-async function settleBackground(): Promise<void> {
-  for (let index = 0; index < 6; index += 1) {
-    await Promise.resolve();
+async function waitForIO(ready: () => boolean): Promise<void> {
+  // WAL writes use real I/O even when the flush and retry timers are faked.
+  for (let index = 0; index < 400; index += 1) {
+    if (ready()) return;
+    await delay(5);
   }
+  throw new Error("Timed out waiting for SDK I/O");
 }
 
 function expectUuidV7(value: unknown): asserts value is string {
@@ -125,6 +129,25 @@ function expectUuidV7(value: unknown): asserts value is string {
   );
 }
 
+it("spools gzip to the default home directory even with identity HTTP encoding", async () => {
+  const client = new TrafficWar({
+    apiKey: "test-default-wal", compression: "none",
+    fetch: async (_url, init) => {
+      const root = join(homedir(), ".trafficwar", "wal", "node");
+      const scopes = await readdir(root);
+      expect(scopes).toHaveLength(1);
+      expect(scopes[0]).toMatch(/^[a-f0-9]{64}$/);
+      const headers = requestHeaders(init!);
+      expect(headers.has("content-encoding")).toBe(false);
+      const file = join(root, scopes[0]!, `${headers.get("idempotency-key")}.json.gz`);
+      expect(gunzipSync(await readFile(file))).toEqual(bodyBuffer(init!));
+      return successResponse(init!);
+    },
+  });
+  client.capture(validEvent);
+  expect((await client.close()).accepted).toBe(1);
+});
+
 it("replays saved gzip first and stages new captures while retrying an outage", async () => {
   const dir = await mkdtemp(join(tmpdir(), "trafficwar-wal-"));
   const oldId = "01950000-0000-7000-8000-000000000001";
@@ -133,7 +156,7 @@ it("replays saved gzip first and stages new captures while retrying an outage", 
     await writeFile(join(dir, `${oldId}.json.gz`), oldBody);
     const calls: string[] = [];
     const client = new TrafficWar({
-      apiKey: "test-key", walDir: dir, compression: "none", flushIntervalMs: 60_000,
+      apiKey: "test-key", walDir: dir, compression: "gzip", flushIntervalMs: 60_000,
       fetch: async (_url, init) => {
         const key = requestHeaders(init!).get("idempotency-key")!;
         expect(requestHeaders(init!).get("content-encoding")).toBe("gzip");
@@ -481,6 +504,7 @@ describe("TrafficWar automatic batching", () => {
     expect(calls).toHaveLength(0);
 
     await vi.advanceTimersByTimeAsync(1);
+    await waitForIO(() => calls.length > 0);
     expect(calls).toHaveLength(1);
     expect(decodedEvents(calls[0]!)).toHaveLength(2);
     await client.flush();
@@ -505,7 +529,7 @@ describe("TrafficWar automatic batching", () => {
       })),
     );
     expect(calls).toHaveLength(0);
-    await settleBackground();
+    await waitForIO(() => calls.length > 0);
     expect(calls).toHaveLength(1);
     expect(decodedEvents(calls[0]!)).toHaveLength(
       TRAFFICWAR_MAX_BATCH_SIZE,
@@ -648,7 +672,7 @@ describe("TrafficWar automatic batching", () => {
     const flushA = client.flush();
     const flushB = client.flush();
     expect(flushA).toBe(flushB);
-    await settleBackground();
+    await waitForIO(() => calls.length > 0);
     expect(calls).toHaveLength(1);
 
     client.capture({ ...validEvent, event: "during-flight" });
@@ -676,7 +700,7 @@ describe("TrafficWar automatic batching", () => {
     });
     client.capture([{ ...validEvent, event: "one" }, { ...validEvent, event: "two" }]);
     const flushing = client.flush();
-    await settleBackground();
+    await waitForIO(() => call !== undefined);
 
     expect(() => client.capture({ ...validEvent, event: "overflow" })).toThrow(
       TrafficWarValidationError,
@@ -707,7 +731,7 @@ describe("TrafficWar automatic batching", () => {
     });
     client.capture({ ...validEvent, event: "in-flight", event_id: eventId });
     const flushing = client.flush();
-    await settleBackground();
+    await waitForIO(() => calls > 0);
 
     expect(() =>
       client.capture({ ...validEvent, event: "duplicate", event_id: eventId }),
@@ -788,6 +812,7 @@ describe("TrafficWar failures and idempotency", () => {
     client.capture({ ...validEvent, event: "retained", properties: { n: 1 } });
 
     await vi.advanceTimersByTimeAsync(1_000);
+    await waitForIO(() => errors.length > 0);
     expect(calls).toHaveLength(1);
     expect(errors).toHaveLength(1);
     expect(errors[0]).toBeInstanceOf(TrafficWarApiError);
@@ -796,7 +821,7 @@ describe("TrafficWar failures and idempotency", () => {
     const result = await client.flush();
     expect(result.accepted).toBe(1);
     expect(calls).toHaveLength(2);
-    expect(calls[0]?.body).toBe(calls[1]?.body);
+    expect(bodyBuffer(calls[0]!)).toEqual(bodyBuffer(calls[1]!));
     expect(requestHeaders(calls[0]!).get("idempotency-key")).toBe(
       requestHeaders(calls[1]!).get("idempotency-key"),
     );
@@ -831,14 +856,14 @@ describe("TrafficWar failures and idempotency", () => {
     try {
       client.capture({ ...validEvent, event: "async-on-error" });
       await vi.advanceTimersByTimeAsync(1_000);
-      await settleBackground();
+      await waitForIO(() => onError.mock.calls.length > 0);
 
       expect(onError).toHaveBeenCalledTimes(1);
       expect(unhandled).toEqual([]);
 
       fail = false;
       await client.flush();
-      await settleBackground();
+      await delay(0);
       expect(unhandled).toEqual([]);
     } finally {
       process.off("unhandledRejection", onUnhandled);
@@ -867,6 +892,7 @@ describe("TrafficWar failures and idempotency", () => {
     client.capture({ ...validEvent, event: "sync-on-error" });
 
     await vi.advanceTimersByTimeAsync(1_000);
+    await waitForIO(() => onError.mock.calls.length > 0);
     expect(onError).toHaveBeenCalledTimes(1);
 
     fail = false;
@@ -876,10 +902,12 @@ describe("TrafficWar failures and idempotency", () => {
   it("automatically retries a retained background batch on a new one-shot timer", async () => {
     vi.useFakeTimers();
     const calls: RequestInit[] = [];
+    const onError = vi.fn();
     const client = new TrafficWar({
       apiKey: "tw_background_retry",
       compression: "none",
       maxRetries: 0,
+      onError,
       fetch: async (_url, init) => {
         calls.push(init);
         return calls.length === 1
@@ -893,16 +921,19 @@ describe("TrafficWar failures and idempotency", () => {
     client.capture({ ...validEvent, event: "automatic-retry" });
 
     await vi.advanceTimersByTimeAsync(1_000);
+    await waitForIO(() => onError.mock.calls.length > 0);
     expect(calls).toHaveLength(1);
     await vi.advanceTimersByTimeAsync(999);
     expect(calls).toHaveLength(1);
     await vi.advanceTimersByTimeAsync(1);
 
+    await waitForIO(() => calls.length > 1);
     expect(calls).toHaveLength(2);
-    expect(calls[0]?.body).toBe(calls[1]?.body);
+    expect(bodyBuffer(calls[0]!)).toEqual(bodyBuffer(calls[1]!));
     expect(requestHeaders(calls[0]!).get("idempotency-key")).toBe(
       requestHeaders(calls[1]!).get("idempotency-key"),
     );
+    await client.flush();
     await expect(client.flush()).resolves.toEqual({
       accepted: 0,
       batches: [],
@@ -1024,7 +1055,7 @@ describe("TrafficWar failures and idempotency", () => {
     client.capture({ ...validEvent, event: "wait" });
     const pending = client.flush();
 
-    await vi.advanceTimersByTimeAsync(0);
+    await waitForIO(() => calls > 0);
     expect(calls).toBe(1);
     await vi.advanceTimersByTimeAsync(999);
     expect(calls).toBe(1);
@@ -1196,7 +1227,7 @@ describe("TrafficWar lifecycle", () => {
     );
     const flushing = client.flush();
     expect(flushing).toBe(closing);
-    await settleBackground();
+    await waitForIO(() => calls.length > 0);
     expect(calls).toHaveLength(1);
 
     gate.resolve(successResponse(calls[0]!, "closing"));
@@ -1223,7 +1254,7 @@ describe("TrafficWar lifecycle", () => {
 
     const flushing = client.flush();
     const closing = client.close();
-    await settleBackground();
+    await waitForIO(() => calls.length > 0);
     expect(calls).toHaveLength(1);
 
     gate.resolve(successResponse(calls[0]!, "close-singleflight"));
@@ -1264,7 +1295,7 @@ describe("TrafficWar lifecycle", () => {
     const result = await client.close();
     expect(result.accepted).toBe(2);
     expect(calls).toHaveLength(3);
-    expect(calls[0]?.body).toBe(calls[1]?.body);
+    expect(bodyBuffer(calls[0]!)).toEqual(bodyBuffer(calls[1]!));
     expect(requestHeaders(calls[0]!).get("idempotency-key")).toBe(
       requestHeaders(calls[1]!).get("idempotency-key"),
     );

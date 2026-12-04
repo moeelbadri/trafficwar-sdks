@@ -48,17 +48,20 @@ def success(request: httpx.Request, suffix: str = "ok") -> httpx.Response:
 
 def test_wal_stages_before_post_and_keeps_unacknowledged_batch(tmp_path: Path) -> None:
     attempts: list[tuple[str, bytes]] = []
+    root = tmp_path / ".trafficwar" / "wal" / "python"
 
     def handler(request: httpx.Request) -> httpx.Response:
         key = request.headers["idempotency-key"]
-        assert request.headers["content-encoding"] == "gzip"
-        assert (tmp_path / f"{key}.json.gz").read_bytes() == request.content
+        assert "content-encoding" not in request.headers
+        files = list(root.glob(f"*/{key}.json.gz"))
+        assert len(files) == 1
+        assert gzip.decompress(files[0].read_bytes()) == request.content
         attempts.append((key, request.content))
         if len(attempts) == 1:
             client.capture({**VALID_EVENT, "event": "during-outage"})
             return httpx.Response(521)
         if len(attempts) == 2:
-            assert len(list(tmp_path.glob("*.json.gz"))) == 2
+            assert len(list(root.glob("*/*.json.gz"))) == 2
             raise httpx.ConnectError("connection refused")
         if len(attempts) == 3:
             return httpx.Response(522)
@@ -66,15 +69,15 @@ def test_wal_stages_before_post_and_keeps_unacknowledged_batch(tmp_path: Path) -
             raise httpx.ConnectError("outage continues")
         return success(request)
 
-    client, http = make_client(handler, wal_dir=tmp_path)
+    client, http = make_client(handler)
     client.capture(VALID_EVENT)
     with pytest.raises(TransportError):
         client.flush()
     assert attempts == [attempts[0]] * 4
-    assert len(list(tmp_path.glob("*.json.gz"))) == 2
+    assert len(list(root.glob("*/*.json.gz"))) == 2
     assert client.close().accepted == 2
     assert attempts[4] == attempts[0]
-    assert not list(tmp_path.iterdir())
+    assert not list(root.glob("*/*.json.gz"))
     http.close()
 
 

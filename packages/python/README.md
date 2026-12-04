@@ -319,10 +319,13 @@ client = TrafficWar(
 
 The decoded JSON limit is 8 MiB and the transmitted-body limit is 2 MiB.
 
-Set `wal_dir` on `TrafficWar` or `AsyncTrafficWar` to a private directory on
-persistent storage, dedicated to one client and ingest destination. The client
-writes each prepared batch as `<id>.json.gz` before sending, regardless of the
-compression option. On startup (when the event loop starts the async client),
+The client always writes each prepared batch as `<id>.json.gz` before sending.
+The default is `~/.trafficwar/wal/python/<scope>/`, where the scope is a hash of
+the working directory, ingest URL, and API key. Set `wal_dir` on either client
+to override it. Use a writable, private directory on persistent storage, with
+a separate path for each concurrent sender. The compression option controls
+only HTTP encoding, not the gzip files on disk. On startup (when the event loop
+starts the async client),
 saved batches send before new ones, using the filename as the idempotency key.
 Files are deleted only after a valid acknowledgement. Events still in memory
 can be lost on exit, and the existing queue limit still applies. Monitor disk

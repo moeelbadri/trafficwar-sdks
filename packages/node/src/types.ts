@@ -129,7 +129,7 @@ export interface TrafficWarOptions extends TrafficWarQueueOptions {
   verbose?: boolean;
   timeoutMs?: number;
   maxRetries?: number;
-  /** Private directory dedicated to this client and destination. */
+  /** Override the always-on WAL directory; dedicate it to this sender and destination. */
   walDir?: string;
   compression?: CompressionMode;
   compressionThresholdBytes?: number;

@@ -65,7 +65,7 @@ async def test_async_wal_replays_original_bytes_before_new_batches(tmp_path: Pat
             assert len(list(tmp_path.glob("*.json.gz"))) == 2
         return success(request)
 
-    client, http = make_client(handler, wal_dir=tmp_path)
+    client, http = make_client(handler, wal_dir=tmp_path, compression="gzip")
     assert (await client.flush()).accepted == 2
     await client.aclose()
     await http.aclose()

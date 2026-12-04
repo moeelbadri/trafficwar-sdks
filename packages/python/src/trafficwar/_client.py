@@ -88,7 +88,6 @@ class TrafficWar(BaseTrafficWar):
         self._queue: deque[dict[str, Any]] = deque()
         self._pending_event_ids: set[str] = set()
         self._pending_count = 0
-        self._prepared: Optional[PreparedRequest] = None
         self._deadline: Optional[float] = None
         self._immediate = bool(self._wal_files)
         self._drain_cycle: Optional[_DrainCycle] = None
@@ -261,29 +260,28 @@ class TrafficWar(BaseTrafficWar):
         batches: list[IngestResult] = []
 
         while True:
-            if self._wal_dir is not None:
-                self._stage_wal()
+            self._stage_wal()
             with self._condition:
                 if self._pending_count == 0 and not self._wal_files:
                     return FlushResult(accepted=accepted, batches=tuple(batches))
-                prepared = self._prepared
                 wal = self._wal_files[0] if self._wal_files else None
 
-            if wal is not None:
-                prepared = self._read_wal(wal[0])
-            elif self._wal_dir is not None:
+            if wal is None:
                 # A capture arrived after the staging snapshot.
                 continue
-            elif prepared is None:
-                prepared = self._prepare_next_batch()
+            try:
+                prepared = self._read_wal(wal[0])
+            except FileNotFoundError:
+                if not wal[1]:
+                    raise
+                self._wal_files.popleft()
+                continue
 
             result = self._send(prepared)
-            if wal is not None:
-                wal[0].unlink()
-                self._wal_files.popleft()
+            wal[0].unlink(missing_ok=True)
+            self._wal_files.popleft()
             with self._condition:
-                self._prepared = None
-                if wal is None or not wal[1]:
+                if not wal[1]:
                     self._pending_count -= len(prepared.events)
                     for event in prepared.events:
                         self._pending_event_ids.remove(event["event_id"])
@@ -299,22 +297,15 @@ class TrafficWar(BaseTrafficWar):
 
     def _prepare_next_batch(self) -> PreparedRequest:
         with self._condition:
-            if self._prepared is not None:
-                return self._prepared
             queued = list(islice(self._queue, 0, MAX_BATCH_EVENTS))
 
         prepared = self._prepare_queued_batch(queued)
-        if self._wal_dir is not None:
-            self._persist_wal(prepared)
+        self._persist_wal(prepared)
         with self._condition:
-            if self._prepared is not None:
-                return self._prepared
             for expected in prepared.events:
                 actual = self._queue.popleft()
                 if actual is not expected:
                     raise RuntimeError("TrafficWar queue order is inconsistent")
-            if self._wal_dir is None:
-                self._prepared = prepared
             return prepared
 
     def _report_background_error(self, error: Exception) -> None:
@@ -325,7 +316,7 @@ class TrafficWar(BaseTrafficWar):
 
     def _send(self, prepared: PreparedRequest) -> IngestResult:
         for attempt in range(self.max_retries + 1):
-            if attempt and self._wal_dir is not None:
+            if attempt:
                 self._stage_wal()
             request = self._request(prepared)
             try:

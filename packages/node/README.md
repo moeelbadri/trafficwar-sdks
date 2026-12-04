@@ -352,9 +352,12 @@ observational: the failed prepared batch remains queued. A later automatic
 attempt or `close` retries that same batch, and `close` surfaces an error if
 delivery still fails.
 
-Set `walDir` to a private directory on persistent storage, dedicated to one
-client and ingest destination. The client writes each prepared batch as
-`<id>.json.gz` before sending, even with `compression: "none"`. On startup it
+The client always writes each prepared batch as `<id>.json.gz` before sending.
+The default is `~/.trafficwar/wal/node/<scope>/`, where the scope is a hash of
+the working directory, ingest URL, and API key. Set `walDir` to override it.
+Use a writable, private directory on persistent storage, with a separate path
+for each concurrent sender. The compression option controls only HTTP encoding,
+not the gzip files on disk. On startup the client
 sends saved batches before new ones, reusing the filename as the idempotency
 key and deleting the file only after a valid acknowledgement. Events still
 in memory can be lost on exit, and the existing queue limit still applies.
@@ -371,7 +374,7 @@ deduplication is limited to the lifetime of its idempotency receipt.
 - `timeoutMs`: timeout for each attempt. Defaults to 30,000 ms, safely above
   TrafficWar's 10-second durable acknowledgement window.
 - `maxRetries`: retries after the first attempt. Defaults to 3.
-- `walDir`: optional directory for durable batch replay. Off by default.
+- `walDir`: override the always-on replay directory.
 - `compression`: `"auto"`, `"gzip"`, or `"none"`. Defaults to `"auto"`.
 - `compressionThresholdBytes`: gzip threshold in auto mode. Defaults to 1024.
 - `flushIntervalMs`: delay from the first pending event to automatic flush.

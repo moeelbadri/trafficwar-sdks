@@ -1,4 +1,6 @@
+import { createHash } from "node:crypto";
 import { mkdir, open, readdir, readFile, rename, unlink } from "node:fs/promises";
+import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { gunzip, gzip } from "node:zlib";
@@ -512,14 +514,14 @@ export class TrafficWar {
   readonly #fetch: TrafficWarFetch;
   readonly #onError: TrafficWarErrorHandler | undefined;
   readonly #catalog: ObservedCatalog;
-  readonly #walDir: string | undefined;
+  readonly #walDir: string;
+  #walReady: Promise<void> | undefined;
   #walFiles: string[] | undefined;
   #walReplayCount = 0;
 
   readonly #queue: NormalizedEvent[] = [];
   readonly #pendingEventIds = new Set<string>();
   #pendingCount = 0;
-  #preparedBatch: PreparedBatch | undefined;
   #timer: ReturnType<typeof setTimeout> | undefined;
   #drainPromise: Promise<FlushResult> | undefined;
   #flushPromise: Promise<FlushResult> | undefined;
@@ -566,7 +568,11 @@ export class TrafficWar {
         path: "options.walDir",
       });
     }
-    this.#walDir = options.walDir === undefined ? undefined : resolve(options.walDir);
+    const scope = createHash("sha256")
+      .update(JSON.stringify([process.cwd(), this.baseUrl, this.#apiKey])).digest("hex");
+    this.#walDir = options.walDir === undefined
+      ? join(homedir(), ".trafficwar", "wal", "node", scope)
+      : resolve(options.walDir);
     this.compressionThresholdBytes = validateIntegerOption(
       "compressionThresholdBytes",
       options.compressionThresholdBytes,
@@ -620,7 +626,13 @@ export class TrafficWar {
       error => this.#reportCatalogError(error),
       this.verbose,
     );
-    if (this.#walDir) this.#startBackgroundDrain();
+    void this.#loadWal().then(() => {
+      if (!this.#closing && !this.#drainPromise && this.#walReplayCount > 0) {
+        this.#startBackgroundDrain();
+      }
+    }, error => {
+      this.#observeBackgroundDrain(Promise.reject(error));
+    });
   }
 
   #reportCatalogError(error: unknown): void {
@@ -863,8 +875,7 @@ export class TrafficWar {
   }
 
   #hasPending(): boolean {
-    return this.#pendingCount > 0 ||
-      (this.#walDir !== undefined && (this.#walFiles === undefined || this.#walFiles.length > 0));
+    return this.#pendingCount > 0 || (this.#walFiles?.length ?? 0) > 0;
   }
 
   #ensureTimer(): void {
@@ -985,45 +996,60 @@ export class TrafficWar {
     return drain;
   }
 
-  async #drain(): Promise<FlushResult> {
-    const batches: IngestResult[] = [];
-    let accepted = 0;
-
-    const dir = this.#walDir;
-    if (dir && !this.#walFiles) {
+  #loadWal(): Promise<void> {
+    return this.#walReady ??= (async () => {
+      const dir = this.#walDir;
       await mkdir(dir, { recursive: true, mode: 0o700 });
       this.#walFiles = (await readdir(dir, { withFileTypes: true }))
         .filter(entry => entry.isFile() && WAL_NAME.test(entry.name))
         .map(entry => entry.name).sort();
       this.#walReplayCount = this.#walFiles.length;
-    }
+    })().catch(error => {
+      this.#walReady = undefined;
+      throw error;
+    });
+  }
+
+  async #drain(): Promise<FlushResult> {
+    const batches: IngestResult[] = [];
+    let accepted = 0;
+    const dir = this.#walDir;
+    await this.#loadWal();
+    const files = this.#walFiles!;
 
     while (this.#hasPending()) {
-      let batch: PreparedBatch;
-      let file: string | undefined;
-      if (dir) {
-        await this.#stageWal();
-        const name = this.#walFiles![0]!;
-        file = join(dir, name);
-        const body = await readFile(file);
-        const decoded = await decompress(body, {
-          maxOutputLength: TRAFFICWAR_MAX_DECODED_BODY_BYTES,
-        });
-        const events: unknown = JSON.parse(decoded.toString("utf8"));
-        if (!Array.isArray(events) || events.length === 0) {
-          throw new TrafficWarValidationError("Invalid TrafficWar WAL batch");
-        }
-        batch = { body, events, contentEncoding: "gzip", idempotencyKey: name.slice(0, -WAL_SUFFIX.length) };
-      } else {
-        batch = this.#preparedBatch ?? (await this.#prepareNextBatch());
-        this.#preparedBatch = batch;
+      await this.#stageWal();
+      const name = files[0]!;
+      const file = join(dir, name);
+      const replayed = this.#walReplayCount > 0;
+      let body: Buffer;
+      try {
+        body = await readFile(file);
+      } catch (error) {
+        if (!replayed || (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        files.shift();
+        this.#walReplayCount--;
+        continue;
       }
+      const decoded = await decompress(body, {
+        maxOutputLength: TRAFFICWAR_MAX_DECODED_BODY_BYTES,
+      });
+      const events: unknown = JSON.parse(decoded.toString("utf8"));
+      if (!Array.isArray(events) || events.length === 0) {
+        throw new TrafficWarValidationError("Invalid TrafficWar WAL batch");
+      }
+      const useGzip = this.compression === "gzip" ||
+        (this.compression === "auto" && decoded.length >= this.compressionThresholdBytes) ||
+        decoded.length > TRAFFICWAR_MAX_COMPRESSED_BODY_BYTES;
+      const batch: PreparedBatch = {
+        body: useGzip ? body : decoded, events, contentEncoding: useGzip ? "gzip" : undefined,
+        idempotencyKey: name.slice(0, -WAL_SUFFIX.length),
+      };
       const result = await this.#send(batch);
-      const replayed = file !== undefined && this.#walReplayCount > 0;
-      if (file !== undefined) {
-        await unlink(file);
-        this.#walFiles!.shift();
-      }
+      await unlink(file).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== "ENOENT") throw error;
+      });
+      files.shift();
       if (replayed) {
         this.#walReplayCount--;
       } else {
@@ -1032,7 +1058,6 @@ export class TrafficWar {
         }
         this.#pendingCount -= batch.events.length;
       }
-      this.#preparedBatch = undefined;
       accepted += result.accepted;
       batches.push(result);
     }
@@ -1041,7 +1066,6 @@ export class TrafficWar {
   }
 
   async #stageWal(): Promise<void> {
-    if (!this.#walDir) return;
     let remaining = this.#queue.length;
     while (remaining > 0) {
       const batch = await this.#prepareNextBatch();
@@ -1062,16 +1086,16 @@ export class TrafficWar {
         const prepared = await prepareRequest(
           events,
           idempotencyKey,
-          this.#walDir ? "gzip" : this.compression,
+          this.compression,
           this.compressionThresholdBytes,
         );
-        if (this.#walDir) {
+        {
           const name = `${idempotencyKey}${WAL_SUFFIX}`;
           const temp = join(this.#walDir, `.${idempotencyKey}.part`);
           const file = await open(temp, "wx", 0o600);
           try {
             try {
-              await file.writeFile(prepared.body);
+              await file.writeFile(prepared.contentEncoding ? prepared.body : await gzipBody(prepared.body));
               await file.sync();
             } finally {
               await file.close();
@@ -1144,7 +1168,7 @@ export class TrafficWar {
     let sawTimeout = false;
 
     for (let attempt = 0; attempt <= this.maxRetries; attempt += 1) {
-      if (attempt > 0 && this.#walDir) await this.#stageWal();
+      if (attempt > 0) await this.#stageWal();
       if (signal?.aborted) {
         throw new TrafficWarConnectionError(
           "TrafficWar request was aborted",

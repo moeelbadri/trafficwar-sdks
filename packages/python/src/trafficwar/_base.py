@@ -1,4 +1,5 @@
 import gzip
+import hashlib
 import io
 import json
 import math
@@ -115,27 +116,32 @@ class BaseTrafficWar:
         self.max_queue_size = self._validate_max_queue_size(max_queue_size)
         self._on_error = self._validate_on_error(on_error)
         self._wal_files: deque[tuple[Path, bool]] = deque()
-        self._wal_dir = Path(wal_dir).absolute() if wal_dir is not None else None
-        if self._wal_dir is not None:
-            self._wal_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-            self._wal_files.extend(
-                (path, True)
-                for path in sorted(self._wal_dir.iterdir())
-                if path.name.endswith(WAL_SUFFIX)
-                and UUID_RE.fullmatch(path.name[: -len(WAL_SUFFIX)])
-                and not path.is_symlink()
-                and path.is_file()
-            )
+        if wal_dir is None:
+            scope = hashlib.sha256(
+                json.dumps([os.getcwd(), self.base_url, self.api_key]).encode()
+            ).hexdigest()
+            self._wal_dir = Path.home() / ".trafficwar" / "wal" / "python" / scope
+        else:
+            self._wal_dir = Path(wal_dir).absolute()
+        self._wal_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self._wal_files.extend(
+            (path, True)
+            for path in sorted(self._wal_dir.iterdir())
+            if path.name.endswith(WAL_SUFFIX)
+            and UUID_RE.fullmatch(path.name[: -len(WAL_SUFFIX)])
+            and not path.is_symlink()
+            and path.is_file()
+        )
 
     def _persist_wal(self, prepared: PreparedRequest) -> None:
         directory = self._wal_dir
-        assert directory is not None
         path = directory / f"{prepared.idempotency_key}{WAL_SUFFIX}"
         temp = directory / f".{prepared.idempotency_key}.part"
         fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
             with os.fdopen(fd, "wb") as file:
-                file.write(prepared.body)
+                body = prepared.body if prepared.content_encoding else self._gzip(prepared.body)
+                file.write(body)
                 file.flush()
                 os.fsync(file.fileno())
             temp.replace(path)
@@ -149,8 +155,7 @@ class BaseTrafficWar:
             temp.unlink(missing_ok=True)
         self._wal_files.append((path, False))
 
-    @staticmethod
-    def _read_wal(path: Path) -> PreparedRequest:
+    def _read_wal(self, path: Path) -> PreparedRequest:
         body = path.read_bytes()
         with gzip.GzipFile(fileobj=io.BytesIO(body)) as stream:
             decoded = stream.read(MAX_DECODED_BODY_BYTES + 1)
@@ -159,11 +164,12 @@ class BaseTrafficWar:
         events = json.loads(decoded)
         if not isinstance(events, list) or not events:
             raise ValidationError("Invalid TrafficWar WAL batch")
+        use_gzip = self._use_gzip(len(decoded)) or len(decoded) > MAX_ENCODED_BODY_BYTES
         return PreparedRequest(
             path="/v1/server/batch",
-            body=body,
+            body=body if use_gzip else decoded,
             idempotency_key=path.name[: -len(WAL_SUFFIX)],
-            content_encoding="gzip",
+            content_encoding="gzip" if use_gzip else None,
             expected_accepted=len(events),
             events=tuple(events),
         )
@@ -468,17 +474,7 @@ class BaseTrafficWar:
         if len(decoded) > MAX_DECODED_BODY_BYTES:
             raise _PreparedRequestTooLarge("decoded")
 
-        use_gzip = (
-            self._wal_dir is not None
-            or self.compression == "gzip"
-            or (
-                self.compression == "auto"
-                and (
-                    len(decoded) >= self.compression_threshold
-                    or len(decoded) > MAX_ENCODED_BODY_BYTES
-                )
-            )
-        )
+        use_gzip = self._use_gzip(len(decoded))
         body = self._gzip(decoded) if use_gzip else decoded
         if len(body) > MAX_ENCODED_BODY_BYTES:
             raise _PreparedRequestTooLarge("wire")
@@ -489,6 +485,12 @@ class BaseTrafficWar:
             content_encoding="gzip" if use_gzip else None,
             expected_accepted=expected_accepted,
             events=events,
+        )
+
+    def _use_gzip(self, size: int) -> bool:
+        return self.compression == "gzip" or (
+            self.compression == "auto"
+            and (size >= self.compression_threshold or size > MAX_ENCODED_BODY_BYTES)
         )
 
     @staticmethod
