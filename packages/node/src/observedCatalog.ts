@@ -9,6 +9,23 @@ function validIdentity(value: unknown): value is string {
     && [...value].length <= 128 && !/\p{Cc}/u.test(value);
 }
 
+function identityValidationDiagnostic(field: string, value: unknown): string | undefined {
+  if (typeof value !== "string") {
+    return `${field} is not a string`;
+  }
+  if (value.trim().length === 0) {
+    return `${field} is blank or whitespace-only`;
+  }
+  const codePointLength = [...value].length;
+  if (codePointLength > 128) {
+    return `${field} exceeds 128 Unicode code points (${codePointLength} found) and will not register in the event catalog`;
+  }
+  if (/\p{Cc}/u.test(value)) {
+    return `${field} contains control characters and will not register in the event catalog`;
+  }
+  return undefined;
+}
+
 /** Per-client memory only. A failed upload never becomes a sent identity. */
 export class ObservedCatalog {
   readonly #pairs = new Map<string, { pair: CatalogPair; sent: boolean }>();
@@ -28,6 +45,23 @@ export class ObservedCatalog {
 
   observe(events: readonly { event: string; label?: unknown }[]): void {
     for (const event of events) {
+      const eventDiagnostic = identityValidationDiagnostic("event", event.event);
+      const labelDiagnostic = identityValidationDiagnostic("label", event.label);
+      
+      if (eventDiagnostic || labelDiagnostic) {
+        if (this.verbose) {
+          try {
+            const messages = [eventDiagnostic, labelDiagnostic].filter((m): m is string => m !== undefined);
+            for (const message of messages) {
+              console.warn(`[TrafficWar] catalog registration skipped: ${message}`);
+            }
+          } catch {
+            // Diagnostics must never affect capture
+          }
+        }
+        continue;
+      }
+
       if (!validIdentity(event.event) || !validIdentity(event.label)) continue;
       const key = JSON.stringify([event.event, event.label]);
       if (this.#pairs.has(key)) continue;

@@ -163,7 +163,10 @@ captureWork({ event: "redis", label: "Different label", source: "redis-1",
   Uploads are chunked at 4,000 entries; the backend service capacity still
   applies. Permanent errors remain pending on cooldown until close.
 - `verbose: true` logs successful new-pair registrations only, never a source
-  inventory or every capture. Debug and verbose remain off by default.
+  inventory or every capture. When a capture is accepted but its `event` or
+  `label` cannot register in the catalog (over 128 Unicode code points, blank,
+  or control characters), `verbose` prints a warning naming the field and the
+  reason. Debug and verbose remain off by default.
 
 The SDK generates a process-monotonic RFC 9562 UUIDv7 `event_id` for each event
 that omits one. A caller may override it with any valid UUID. Caller-owned
@@ -183,6 +186,62 @@ of one request share `trace_id`. `span_kind` is one of `server`, `client`,
 `producer`, `consumer`, or `internal`, lowercase; any other value is
 rejected. It does not replace `source`, and it is not decorative: `event`,
 `source`, and `span_kind` are the three fields that place a span on a tier.
+
+## Static vs dynamic field values
+
+The four identity fields—`event`, `source`, `label`, and `operation_type`—must
+be **static literals** that remain consistent across the same operation. Dynamic
+values computed per-request break catalog registration and clutter the event map.
+
+**Identity fields (use static values only):**
+- `event`: the category name, e.g. `"http"` or `"database"`. Never computed.
+- `source`: a stable alias for the emitting host or dependency, e.g.
+  `"backend-a"`, `"db-primary"`, or `"redis-1"`. Use an allowlist if derived
+  from headers (e.g. `Origin` → `"web-direct"` or `"web-other"`). Never forward
+  raw header values.
+- `label`: the human route name, e.g. `"Checkout"` or `"List Users"`. Shared
+  across all requests that follow the same code path. Never computed from
+  request parameters or IDs.
+- `operation_type`: the concrete work name, e.g. `"route.handler"`,
+  `"postgres.select"`. Fixed per code location. Never dynamic.
+
+**Example: common mistakes:**
+```ts
+// ✗ WRONG: dynamic source from Host header
+trafficwar.capture({
+  event: "http",
+  source: req.headers["host"],  // Every hostname becomes a distinct station
+  label: req.path,              // Every URL becomes a distinct route
+  // ...
+});
+
+// ✓ RIGHT: static values
+trafficwar.capture({
+  event: "http",
+  source: "backend-a",           // Stable instance alias
+  label: "List Users",           // Same label for GET /users, /users?page=2, etc
+  path: req.route || req.path,   // The route template, e.g. "/users"
+  // ...
+});
+
+// ✗ WRONG: dynamic label
+const label = `${req.method} ${req.path}`;  // Varies per request
+trafficwar.capture({ event, source, label, /* ... */ });
+
+// ✓ RIGHT: static label
+trafficwar.capture({
+  event: "http",
+  label: "List Users",  // Same for all /users requests
+  path: "/users",       // The matched route template
+  http_method: "GET",
+  // ...
+});
+```
+
+Overly long `event` or `label` strings (over 128 Unicode code points) are
+accepted as valid events but do not register in the automatic event catalog.
+Whitespace and case are preserved exactly; treat the pair as the identity, not
+a concatenation of its parts.
 
 ## Traces and tiers
 

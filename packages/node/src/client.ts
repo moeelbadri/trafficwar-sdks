@@ -1031,12 +1031,29 @@ export class TrafficWar {
         this.#walReplayCount--;
         continue;
       }
-      const decoded = await decompress(body, {
-        maxOutputLength: TRAFFICWAR_MAX_DECODED_BODY_BYTES,
-      });
-      const events: unknown = JSON.parse(decoded.toString("utf8"));
-      if (!Array.isArray(events) || events.length === 0) {
-        throw new TrafficWarValidationError("Invalid TrafficWar WAL batch");
+      let decoded: Buffer;
+      let events: unknown;
+      try {
+        decoded = await decompress(body, {
+          maxOutputLength: TRAFFICWAR_MAX_DECODED_BODY_BYTES,
+        });
+        events = JSON.parse(decoded.toString("utf8"));
+        if (!Array.isArray(events) || events.length === 0) {
+          throw new Error("empty batch");
+        }
+      } catch {
+        // A corrupt or partial WAL file must not block replay of the rest.
+        // Quarantine it (rename, never delete) so its events remain on disk
+        // for manual recovery and the drain can continue.
+        const quarantined = join(dir, `${name.slice(0, -WAL_SUFFIX.length)}.corrupt.json.gz`);
+        await rename(file, quarantined).catch(() => undefined);
+        files.shift();
+        if (replayed) this.#walReplayCount--;
+        this.#debugLog("quarantined corrupt WAL file", {
+          file: name,
+          quarantined,
+        });
+        continue;
       }
       const useGzip = this.compression === "gzip" ||
         (this.compression === "auto" && decoded.length >= this.compressionThresholdBytes) ||

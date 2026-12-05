@@ -1302,3 +1302,130 @@ describe("TrafficWar lifecycle", () => {
     expect(decodedEvents(calls[2]!)[0]?.event).toBe("after-failed-close");
   });
 });
+
+describe("WAL recovery scenarios", () => {
+  it("recovers a single pre-existing batch after simulated restart", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "trafficwar-wal-recover-"));
+    const id = "01950000-0000-7000-8000-000000000011";
+    const body = gzipSync(JSON.stringify([{ ...validEvent, event: "pre-restart" }]));
+    try {
+      await writeFile(join(dir, `${id}.json.gz`), body);
+      const calls: RequestInit[] = [];
+      const client = new TrafficWar({
+        apiKey: "tw_recover", walDir: dir, compression: "gzip", flushIntervalMs: 60_000,
+        maxRetries: 0,
+        fetch: async (_url, init) => {
+          calls.push(init);
+          return successResponse(init, "recover-single");
+        },
+      });
+      const result = await client.flush();
+      expect(result.accepted).toBe(1);
+      expect(calls).toHaveLength(1);
+      expect(requestHeaders(calls[0]!).get("idempotency-key")).toBe(id);
+      expect(decodedEvents(calls[0]!)[0]?.event).toBe("pre-restart");
+      // File deleted after successful delivery
+      await client.close();
+      expect(await readdir(dir)).toEqual([]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("recovers multiple queued batches after simulated restart", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "trafficwar-wal-multi-"));
+    const ids = [
+      "01950000-0000-7000-8000-000000000021",
+      "01950000-0000-7000-8000-000000000022",
+      "01950000-0000-7000-8000-000000000023",
+    ];
+    const bodies = ids.map((id, i) =>
+      gzipSync(JSON.stringify([{ ...validEvent, event: `batch-${i}` }]))
+    );
+    try {
+      for (let i = 0; i < ids.length; i++) {
+        await writeFile(join(dir, `${ids[i]}.json.gz`), bodies[i]!);
+      }
+      const delivered: string[] = [];
+      const client = new TrafficWar({
+        apiKey: "tw_recover_multi", walDir: dir, compression: "gzip", flushIntervalMs: 60_000,
+        maxRetries: 0,
+        fetch: async (_url, init) => {
+          delivered.push(decodedEvents(init)[0]?.event as string);
+          return successResponse(init, "recover-multi");
+        },
+      });
+      const result = await client.flush();
+      expect(result.accepted).toBe(3);
+      expect(delivered.sort()).toEqual(["batch-0", "batch-1", "batch-2"]);
+      await client.close();
+      expect(await readdir(dir)).toEqual([]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("skips a corrupted (non-gzip) WAL file and continues with valid ones", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "trafficwar-wal-corrupt-"));
+    const corruptId = "01950000-0000-7000-8000-000000000031";
+    const validId = "01950000-0000-7000-8000-000000000032";
+    const validBody = gzipSync(JSON.stringify([{ ...validEvent, event: "valid-after-corrupt" }]));
+    try {
+      // Write a corrupted WAL file and a valid one after it (later UUID = replayed second)
+      await writeFile(join(dir, `${corruptId}.json.gz`), Buffer.from("not-valid-gzip-data"));
+      await writeFile(join(dir, `${validId}.json.gz`), validBody);
+      const delivered: string[] = [];
+      const client = new TrafficWar({
+        apiKey: "tw_corrupt", walDir: dir, compression: "gzip", flushIntervalMs: 60_000,
+        maxRetries: 0,
+        fetch: async (_url, init) => {
+          delivered.push(decodedEvents(init)[0]?.event as string);
+          return successResponse(init, "recover-corrupt");
+        },
+      });
+      // Corrupted file is skipped (quarantined), valid file is delivered
+      const result = await client.flush();
+      expect(result.accepted).toBe(1);
+      expect(delivered).toEqual(["valid-after-corrupt"]);
+      await client.close();
+      // Corrupted file renamed to .corrupt.json.gz, valid file deleted
+      const remaining = await readdir(dir);
+      expect(remaining).toHaveLength(1);
+      expect(remaining[0]).toMatch(/\.corrupt\.json\.gz$/);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("retains WAL file on delivery failure and re-sends on next flush", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "trafficwar-wal-retain-"));
+    const id = "01950000-0000-7000-8000-000000000041";
+    const body = gzipSync(JSON.stringify([{ ...validEvent, event: "retained-on-fail" }]));
+    try {
+      await writeFile(join(dir, `${id}.json.gz`), body);
+      let attempt = 0;
+      const client = new TrafficWar({
+        apiKey: "tw_retain", walDir: dir, compression: "gzip", flushIntervalMs: 60_000,
+        maxRetries: 0,
+        fetch: async (_url, init) => {
+          attempt++;
+          if (attempt === 1) {
+            return makeResponse({ status: "error", error: "server down" }, { status: 503 });
+          }
+          return successResponse(init, "retain-success");
+        },
+      });
+      // First flush fails
+      await expect(client.flush()).rejects.toMatchObject({ status: 503 });
+      // File still present
+      expect(await readdir(dir)).toContain(`${id}.json.gz`);
+      // Second flush succeeds
+      const result = await client.flush();
+      expect(result.accepted).toBe(1);
+      await client.close();
+      expect(await readdir(dir)).toEqual([]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});

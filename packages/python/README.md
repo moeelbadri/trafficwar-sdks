@@ -10,10 +10,10 @@ Official, typed Python server SDK for durable event ingestion into
 ## AI-assisted integration
 
 1. Use `trafficwar` 2.0+ in a trusted backend. Installing it does not instrument your framework. Find the request completion hook and matched route template. Reuse one sync or async client per server-side API key; drain it during graceful shutdown, not per request.
-2. Start with one measured handler span: `event="http"`, `span_kind="server"`, `source="backend-a"`, `operation_type="route.handler"`. Use a stable `label` such as `GET /users/:id` and the matched `path` such as `/users/:id`. Different routes need distinct labels; replicas share the label and differ by `source`. The API key selects the service; do not invent `origin`, `station_name`, or `service_id` fields.
+2. Start with one measured handler span: `event="http"`, `span_kind="server"`, `source="backend-a"`, `operation_type="route.handler"`. Use a stable `label` such as `GET /users/:id` and the matched `path` such as `/users/:id`. Different routes need distinct labels; replicas share the label and differ by `source`. The API key selects the service; do not invent `origin`, `station_name`, or `service_id` fields. Keep identity fields static: use stable aliases for `source`, not request headers. Use route templates for `label`, not computed values per request.
 3. Record the wall-clock start before work and elapsed time with `perf_counter()`. Add only measured dependency and edge spans. An outer server-side interval is not a browser round trip. Use the rules in [Traces and tiers](#traces-and-tiers) before choosing the source. Exclude TrafficWar's own requests and live streams from instrumentation.
 4. Record the actual method and response status, or a nonblank error/code if no response exists. Keep capture failures from changing the response or hiding an application exception. Do not capture raw URLs, headers, cookies, bodies, SQL, secrets, or personal data. Use a private destination unless publishing route, outcome, and timing metadata is intentional.
-5. Verify through the real framework hook with fake ingest: exercise success, failure, and two URLs matching the same template. Check stable route identity, actual outcome and timing, redaction, and that a failed capture leaves the application outcome intact. For a trace, check the same `trace_id` and `label`, unique event IDs, and dependency → backend → edge wire order. Python does not register a catalog of observed pairs.
+5. Verify through the real framework hook with fake ingest: exercise success, failure, and two URLs matching the same template. Check stable route identity, actual outcome and timing, redaction, and that a failed capture leaves the application outcome intact. For a trace, check the same `trace_id` and `label`, unique event IDs, and dependency → backend → edge wire order. **Python does not register a catalog of observed pairs; use Node SDK for services requiring catalog visibility.**
 
 ## Install
 
@@ -239,6 +239,53 @@ the human route name (`Checkout`), `path` for the route URL
 does not replace `source`, and it is not decorative: `event`, `source`, and
 `span_kind` are the three fields that place a span on a tier.
 
+## Static vs dynamic field values
+
+The four identity fields—`event`, `source`, `label`, and `operation_type`—must
+be **static literals** that remain consistent across the same operation. Dynamic
+values computed per-request break catalog registration in the Node SDK and
+clutter the event map in both SDKs.
+
+**Identity fields (use static values only):**
+- `event`: the category name, e.g. `"http"` or `"database"`. Never computed.
+- `source`: a stable alias for the emitting host or dependency, e.g.
+  `"backend-a"`, `"db-primary"`, or `"redis-1"`. Use an allowlist if derived
+  from headers (e.g. `Origin` → `"web-direct"` or `"web-other"`). Never forward
+  raw header values.
+- `label`: the human route name, e.g. `"Checkout"` or `"List Users"`. Shared
+  across all requests that follow the same code path. Never computed from
+  request parameters or IDs.
+- `operation_type`: the concrete work name, e.g. `"route.handler"`,
+  `"postgres.select"`. Fixed per code location. Never dynamic.
+
+**Example: common mistakes:**
+```python
+# ✗ WRONG: dynamic source and label from request data
+client.capture({
+    "event": "http",
+    "source": request.headers.get("host", ""),  # Every hostname → distinct station
+    "label": f"GET {request.path}",             # Every URL → distinct route
+    "path": request.path,
+    # ...
+})
+
+# ✓ RIGHT: static values
+client.capture({
+    "event": "http",
+    "source": "backend-a",        # Stable instance alias
+    "label": "List Users",        # Same label for GET /users, /users?page=2, etc.
+    "path": "/users",             # The matched route template
+    "http_method": "GET",
+    # ...
+})
+```
+
+Overly long `event` or `label` strings (over 128 Unicode code points) are
+accepted as valid events but do not register in the automatic event catalog
+(Node SDK only; Python does not register a catalog). Whitespace and case are
+preserved exactly; treat the pair as the identity, not a concatenation of its
+parts.
+
 ## Traces and tiers
 
 Spans of one request share `trace_id` and `label`. There is no `span_id` or
@@ -318,6 +365,12 @@ client = TrafficWar(
 ```
 
 The decoded JSON limit is 8 MiB and the transmitted-body limit is 2 MiB.
+
+**Catalog registration note**: The Node SDK automatically registers observed
+`event`/`label` pairs for visibility in the TrafficWar dashboard. The Python SDK
+does not support automatic catalog registration. If your service requires
+catalog visibility, consider using the Node SDK for that service, or update the
+catalog manually via the backend API.
 
 The client always writes each prepared batch as `<id>.json.gz` before sending.
 The default is `~/.trafficwar/wal/python/<scope>/`, where the scope is a hash of

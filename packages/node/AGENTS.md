@@ -77,3 +77,88 @@ Use a fake ingest endpoint with the real SDK. Drive the real framework hook with
   registered new pairs, not source inventory or every capture. Both default off.
 
 See the README for field details, actor identity, trace examples, and tier precedence.
+
+## Common mistakes and how to fix them
+
+**Dynamic values in identity fields**: Each distinct `source`, `label`, or `operation_type` creates a separate catalog entry and clutters the map. Use stable aliases and route templates, not request parameters or IDs.
+
+```ts
+// ✗ WRONG: label varies per request
+trafficwar.capture({
+  event: "http",
+  label: `GET /users/${userId}`,  // Every user ID → new entry
+  source: req.headers.host,        // Every hostname → new entry
+  // ...
+});
+
+// ✓ RIGHT: static values
+trafficwar.capture({
+  event: "http",
+  label: "Get User",        // Same label for all user detail requests
+  source: "backend-a",      // Stable instance name
+  path: "/users/:id",       // Route template
+  // ...
+});
+```
+
+**Control characters or over-length strings in `event` or `label`**: Strings exceeding 128 Unicode code points or containing control characters are accepted as valid events but skipped for catalog registration. Use short, plain-text names.
+
+```ts
+// ✗ WRONG: too long, contains newline
+trafficwar.capture({
+  event: "user_registration_completion\nstep",  // Control char + too long
+  label: "User Registration Complete (Step 1 of 5) - Processing Details",
+  // ...
+});
+
+// ✓ RIGHT: concise, plain text
+trafficwar.capture({
+  event: "user",
+  label: "Registration",  // Under 128 code points, no controls
+  // ...
+});
+```
+
+**Blank or missing identity strings**: `event`, `label`, `source`, and `operation_type` are required and must be non-blank. All four fail validation if missing, blank, or non-string.
+
+```ts
+// ✗ WRONG: blank values
+trafficwar.capture({
+  event: "",
+  label: "   ",
+  source: undefined,
+  operation_type: "",
+  // ...
+});  // Throws validation error; nothing captured.
+
+// ✓ RIGHT: all required fields present and non-blank
+trafficwar.capture({
+  event: "http",
+  label: "Homepage",
+  source: "backend-a",
+  operation_type: "route.handler",
+  // ...
+});
+```
+
+**Forwarding raw headers as `source`**: Use an allowlist. Arbitrary `Host`, `Origin`, or `Referer` values become distinct stations and obscure the real infrastructure.
+
+```ts
+// ✗ WRONG: forwards any hostname
+trafficwar.capture({
+  event: "http",
+  source: req.headers["origin"] || "unknown",  // Unbounded cardinality
+  // ...
+});
+
+// ✓ RIGHT: allow-list with fallback
+const allowedOrigins = new Set(["https://app.example.com", "https://staging.example.com"]);
+const origin = req.headers.origin && allowedOrigins.has(req.headers.origin)
+  ? "web-trusted"
+  : "web-other";
+trafficwar.capture({
+  event: "http",
+  source: origin,
+  // ...
+});
+```

@@ -25,6 +25,29 @@ instrumentation. Framework integration examples live under `examples/`.
   JSON, API polling, explicit catalog, or strict/static options are supported.
   Python does not yet register observed pairs.
 
+## Field semantics
+
+Understanding these field roles prevents the most common integration mistakes:
+
+| Field | Role | Correct values | Wrong values |
+|---|---|---|---|
+| `event` | Event category | `"http"`, `"database"`, `"redis"`, `"s3"`, `"external"` | Computed strings, free text |
+| `source` | Stable instance alias for the emitting host or dependency | `"backend-a"`, `"db-primary"`, `"redis-1"`, `"google-routes"` | `request.headers.host`, raw URLs from untrusted headers |
+| `label` | Human-readable route name, shared by all spans of that operation | `"Checkout"`, `"GET /users/:id"` | `f"GET {request.path}"`, `"User profile page v2 for existing users"` |
+| `operation_type` | The concrete work performed | `"route.handler"`, `"postgres.select"`, `"redis.get"` | `"user_query"`, `"my_function"` |
+| `span_kind` | Actor role; determines tier with `event` and `source` | `"server"`, `"client"` | Omitted, used as tier override for `source` |
+| `path` | Matched route template, not the raw URL | `"/users/:id"` | `request.url`, `"/users/123"` |
+
+**Identity fields must be static literals:**
+- `source`, `label`, and `operation_type` must remain constant for the same operation across all requests.
+- Dynamic values (computed per-request from IDs, paths, or headers) create unbounded cardinality: each unique value becomes a distinct station or route in the map.
+- Identity strings over 128 Unicode code points or containing control characters are accepted as events but skipped for catalog registration (Node SDK only).
+
+**Tier placement depends on three fields:**
+- `event`, `source`, and `span_kind` together determine which tier a span appears on.
+- `source` is checked before `span_kind` for HTTP events: `https://api.example.com` is Edge even with `span_kind="server"`.
+- Use `source="backend-a"` (plain alias) for handler spans, `source="https://app.example.com"` or `source="web-direct"` for edge spans.
+
 ## Maintaining the SDKs
 
 - Keep Node dependency-free, server-only, and compatible with Node 22+;
@@ -39,7 +62,9 @@ instrumentation. Framework integration examples live under `examples/`.
   not per capture. flush/close await work without failing event delivery.
 - Never rewrite event/label values, restore scanning/persistence, log payloads
   or credentials, or make catalog-valid labels a requirement for valid events.
-  Keep debug diagnostics; verbose logs successful new registrations only.
+  Keep debug diagnostics; verbose logs successful new registrations only. When
+  verbose is on, also log which captures were skipped for catalog registration
+  and why (too long, control chars, etc.).
 - Server deletion does not clear a running client's sent memory; restart and
   observe the pair again to register it anew. Keep labels low-cardinality.
 - Update the package README, agent guide, tests, and `CHANGELOG.md` when a
