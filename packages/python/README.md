@@ -261,23 +261,27 @@ clutter the event map in both SDKs.
 **Example: common mistakes:**
 ```python
 # ✗ WRONG: dynamic source and label from request data
-client.capture({
-    "event": "http",
-    "source": request.headers.get("host", ""),  # Every hostname → distinct station
-    "label": f"GET {request.path}",             # Every URL → distinct route
-    "path": request.path,
-    # ...
-})
+client.capture(
+    {
+        "event": "http",
+        "source": request.headers.get("host", ""),  # Every hostname → distinct station
+        "label": f"GET {request.path}",  # Every URL → distinct route
+        "path": request.path,
+        # ...
+    }
+)
 
 # ✓ RIGHT: static values
-client.capture({
-    "event": "http",
-    "source": "backend-a",        # Stable instance alias
-    "label": "List Users",        # Same label for GET /users, /users?page=2, etc.
-    "path": "/users",             # The matched route template
-    "http_method": "GET",
-    # ...
-})
+client.capture(
+    {
+        "event": "http",
+        "source": "backend-a",  # Stable instance alias
+        "label": "List Users",  # Same label for GET /users, /users?page=2, etc.
+        "path": "/users",  # The matched route template
+        "http_method": "GET",
+        # ...
+    }
+)
 ```
 
 Overly long `event` or `label` strings (over 128 Unicode code points) are
